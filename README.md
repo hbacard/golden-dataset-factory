@@ -1,26 +1,60 @@
-# Golden Dataset Factory
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
+    <img src="docs/images/logo-light.svg" alt="Golden Dataset Factory" width="380">
+  </picture>
+</p>
 
-Turn your chunks into questions with proof, to evaluate RAG and agentic RAG.
+<p align="center">
+  <b>Turn your chunks into questions with proof, to evaluate your RAG.</b>
+</p>
+
+<p align="center">
+  <a href="https://github.com/hbacard/golden-dataset-factory/actions/workflows/ci.yml"><img src="https://github.com/hbacard/golden-dataset-factory/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/hbacard/golden-dataset-factory/tags"><img src="https://img.shields.io/github/v/tag/hbacard/golden-dataset-factory?label=version&color=14213d" alt="Latest version"></a>
+  <img src="https://img.shields.io/badge/python-3.12%2B-14213d" alt="Python 3.12 or later">
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/review.png">
+    <img src="docs/images/demo.gif" alt="Reviewing questions: each one faces the passage that proves its answer, highlighted in gold. One is kept, one is rejected as too vague, then the dataset is ready to export." width="860">
+  </picture>
+</p>
+
+<p align="center">
+  <sub>Questions written from the Pydantic AI documentation, translated from French for this demo.</sub>
+</p>
 
 Each question comes with its answer and with the exact words of your corpus that
 support it. A retrieved text is right if it contains those words, so the dataset
-survives re-chunking, re-embedding and a change of database.
+**survives re-chunking, re-embedding and a change of database**. No ids to keep in sync.
+
+- **Questions people would ask.** The writer never sees your document, only facts taken
+  from it. No more "According to passage 2..." or "What is this document about?".
+- **You decide.** Keep, correct or reject each question next to its proof. Your
+  decisions guide the next batch.
+- **Your models, your data.** Ollama, vLLM or any OpenAI-compatible server. Chunks come
+  from Qdrant or from a file, before or after ingestion.
+- **Your tools.** Langfuse, DeepEval, Ragas or JSONL. Search metrics need no model.
 
 ## Try it
 
-Python 3.12 or later, and any OpenAI-compatible model server (Ollama by default):
+Python 3.12 or later, [uv](https://docs.astral.sh/uv/), and a model server (Ollama by
+default):
 
 ```bash
-uv sync    # or: pip install -e .
+git clone https://github.com/hbacard/golden-dataset-factory.git
+cd golden-dataset-factory
+uv sync
 uv run golden-factory ui
 ```
 
-Your browser opens on three steps:
+Your browser opens. A sample corpus is included, so you can start without your own.
 
 1. **Set up**: your Qdrant collection, a file of chunks or the sample; who asks the
-   questions; which model writes them.
-2. **Review**: each question faces its proof, highlighted in the original text. Keep,
-   correct, reject or delete it. What you keep and reject guides the next ones.
+   questions; which model writes them, and how many.
+2. **Review**: each question faces its proof, highlighted in the original text.
 3. **Export**: Langfuse, DeepEval, Ragas or a JSONL file, with a test of how many
    questions plain keyword search already solves.
 
@@ -153,7 +187,11 @@ hit@k, recall@k, precision@k and MRR are computed without a model. See
 
 ```bash
 uv run --extra dev pytest
+uv run --extra dev ruff check .
 ```
+
+The [CI](.github/workflows/ci.yml) also installs the built package and starts it, on
+every push to `main` and every pull request.
 
 ## Who made this
 
