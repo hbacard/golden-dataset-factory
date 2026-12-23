@@ -89,6 +89,20 @@ def test_write_review_delete_and_write_more(project):
     assert len(quotes) == len(set(quotes)) == 5 and quote not in quotes
 
 
+def test_keep_only_the_parents(project):
+    chunks = [{"kind" if k == "chunk_type" else k: c[k] for k in c} for c in CHUNKS]
+    path = project.upload("other.json", json.dumps(chunks).encode())["path"]
+    source = {"kind": "file", "path": path}
+    project.update({"source": source})
+    found = project.inspect()
+    assert found["count"] == 12
+    # as sent back by the page, through JSON
+    where = json.loads(json.dumps([found["fields"]["parents"]]))
+    project.update({"source": source | {"where": where}})
+    found = project.inspect()
+    assert found["count"] == 6 and found["fields"]["parents"] is None
+
+
 def test_decisions_guide_the_next_questions(project):
     project.build(2)
     wait(project)

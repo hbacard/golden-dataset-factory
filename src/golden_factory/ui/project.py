@@ -154,6 +154,8 @@ class Project:
         }
         if source.get("all_chunks"):
             overrides["where"] = ()
+        elif source.get("where"):
+            overrides["where"] = tuple(map(tuple, source["where"]))
         if kind == "sample":
             return open_source(chunks=SAMPLE)
         if kind == "file":

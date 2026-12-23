@@ -251,6 +251,62 @@ def test_fields():
         detect_fields([{"foo": 1}])
 
 
+@pytest.mark.parametrize(
+    ("parent", "child", "advice"),
+    [
+        ({"kind": "parent"}, {"kind": "child"}, "kind=parent"),
+        ({"level": "Parent_chunk"}, {"level": "Child_chunk"}, "level=Parent_chunk"),
+        ({"metadata": {"type": "parent"}}, {"metadata": {"type": "child"}},
+         "metadata.type=parent"),
+        ({"id": "1"}, {"id": "2", "parent_id": "1"}, "parent_id="),
+        ({"id": "1", "parent_id": None}, {"id": "2", "parent_id": "1"}, "parent_id="),
+    ],
+)  # fmt: skip
+def test_unknown_parents_are_reported(tmp_path, capsys, parent, child, advice):
+    path = tmp_path / "c.json"
+    records = [{"text": "long", **parent}, {"text": "a"} | child, {"text": "b"} | child]
+    path.write_text(json.dumps(records))
+    args = ["inspect", "--chunks", str(path)]
+    assert main(args) == 0
+    out = capsys.readouterr().out
+    assert f"--where {advice}\n" in out and "3 chunks" in out
+    # the advice works, and choosing silences it
+    assert main([*args, "--where", advice]) == 0
+    out = capsys.readouterr().out
+    assert "1 chunks" in out and "long" in out and "Warning" not in out
+    assert main([*args, "--all-chunks"]) == 0
+    assert "Warning" not in capsys.readouterr().out
+
+
+def test_no_false_alarm_about_parents():
+    title = [{"text": "a", "title": "Parent"}, {"text": "b", "title": "Other"}]
+    children = [{"text": "a", "parent_id": "1"}, {"text": "b", "parent_id": "2"}]
+    for records in (CHUNKS, title, children, [{"text": "a"}]):
+        assert detect_fields(records).parents is None
+
+
+def test_chunks_without_a_field_in_qdrant(tmp_path, capsys):
+    from qdrant_client import QdrantClient, models
+
+    client = QdrantClient(path=str(tmp_path / "q"))
+    size = models.VectorParams(size=2, distance=models.Distance.DOT)
+    client.create_collection("docs", vectors_config=size)
+    payloads = [{"text": "p"}, {"text": "c", "parent_id": "0"}]
+    client.upsert(
+        "docs",
+        [
+            models.PointStruct(id=i, vector=[0, 1], payload=p)
+            for i, p in enumerate(payloads)
+        ],
+    )
+    client.close()
+    args = ["inspect", "--qdrant", str(tmp_path / "q"), "--collection", "docs"]
+    assert main(args) == 0
+    assert "--where parent_id=" in capsys.readouterr().out
+    assert main([*args, "--where", "parent_id="]) == 0
+    assert "1 chunks" in capsys.readouterr().out
+
+
 def test_http_retries_then_gives_up(serve):
     statuses = [429, 503, 200]
     server = serve(lambda *_: (statuses.pop(0), {"ok": True}))

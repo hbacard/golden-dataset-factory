@@ -65,6 +65,36 @@ Your browser opens. A sample corpus is included, so you can start without your o
 The interface runs on your computer only. `golden-factory ui my.jsonl` opens an
 existing dataset, including one made with the command line.
 
+## Your chunks
+
+Your documents must already be split, with
+[chunkflow](https://github.com/hbacard/chunkflow) or any other tool. Each chunk is a
+JSON object, in a file or as the payload of a Qdrant point:
+
+```json
+{"text": "...", "source_file": "guide.md", "heading_path": "Guide > Setup", "chunk_type": "parent"}
+```
+
+| What | Recognised names | If yours is different |
+|---|---|---|
+| Text, required | `text`, `page_content`, `content`, `chunk_text`, `document`, `body` | `--text-field` |
+| File name | `source_file`, `source`, `metadata.source`, `file_name`, `url`... | `--source-field` |
+| Section | `heading_path`, `section`, `heading`, `title`... | `--section-field` |
+
+Dots reach nested fields (`metadata.source`).
+
+**Parent/child chunks.** Questions must come from the parents only, which is automatic
+when `chunk_type` is `parent` or `child`. With another field, you are warned and told
+what to add: `--where kind=parent`, or `--where parent_id=` to keep the chunks that have
+no `parent_id`. In the interface, it is one button. When you evaluate, compare with the
+text of the parents your search returns: a quote can be longer than a child.
+
+Check what will be read before writing any question. No model is called:
+
+```bash
+uv run golden-factory inspect --chunks chunks.json
+```
+
 ## In a terminal
 
 ```bash
@@ -85,11 +115,6 @@ uv run golden-factory export pumps.jsonl --to langfuse --name pumps/search
 ```
 
 `--chunks chunks.json` (or `.jsonl`) replaces `--qdrant` before ingestion.
-
-**Your fields.** The names used by chunkflow and LangChain are recognised, and only
-the parents of a parent/child collection are kept. Otherwise use `--text-field`,
-`--source-field`, `--section-field` and `--where field=value`; dots reach nested
-fields (`metadata.source`).
 
 **Your model.** Any server with an OpenAI-compatible API works. Your chunks are sent
 to the servers you name and nowhere else.

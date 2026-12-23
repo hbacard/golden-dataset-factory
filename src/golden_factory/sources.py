@@ -20,6 +20,12 @@ SOURCE_KEYS = (
 SECTION_KEYS = (
     "heading_path", "section", "metadata.section", "heading", "title", "metadata.title",
 )  # fmt: skip
+PARENT_ID_KEYS = (
+    "parent_id", "metadata.parent_id", "parentId", "metadata.parentId",
+    "parent_chunk_id", "metadata.parent_chunk_id",
+)  # fmt: skip
+
+Condition = tuple[str, str | int | bool | None]
 
 
 class SourceError(ValueError):
@@ -31,13 +37,18 @@ class Fields:
     """Which keys of a record hold what. Dots reach nested keys: ``metadata.source``.
 
     ``where`` keeps only the records having these values, typically the parents of
-    a parent/child collection: they are what the retriever returns.
+    a parent/child collection: they are what the retriever returns. The value None
+    keeps the records without this key.
+
+    ``parents`` is a condition to suggest: it is set when parents and children seem
+    to be read together, so that nobody finds out from the questions.
     """
 
     text: str
     source: str | None = None
     section: str | None = None
-    where: tuple[tuple[str, str | int | bool], ...] = ()
+    where: tuple[Condition, ...] = ()
+    parents: Condition | None = None
 
 
 def get(record: dict, key: str | None):
@@ -48,6 +59,23 @@ def get(record: dict, key: str | None):
             return None
         value = value.get(part)
     return value
+
+
+def find_parents(records: list[dict]) -> Condition | None:
+    """A condition that picks the parents, if the records mix them with children."""
+    keys = {k: None for r in records for k in r if k != "metadata"}
+    for r in records:
+        if isinstance(r.get("metadata"), dict):
+            keys |= {f"metadata.{k}": None for k in r["metadata"]}
+    for key in keys:
+        values = {v for r in records if isinstance(v := get(r, key), str)}
+        kinds = {v: v.lower().split("_")[0] for v in values}
+        if set(kinds.values()) == {"parent", "child"}:
+            return key, next(v for v in sorted(kinds) if kinds[v] == "parent")
+    for key in PARENT_ID_KEYS:
+        if len({get(r, key) in (None, "") for r in records}) == 2:
+            return key, None
+    return None
 
 
 def detect_fields(records: Iterable[dict], **overrides) -> Fields:
@@ -72,7 +100,12 @@ def detect_fields(records: Iterable[dict], **overrides) -> Fields:
         keys = ", ".join(sorted({k for r in sample for k in r})) or "none"
         what = "cannot tell which field" if text is None else f"field {text!r} never"
         raise SourceError(f"{what} holds the text of the chunks. Fields found: {keys}")
-    return Fields(**fields)
+    unsure = not fields["where"] and overrides.get("where") is None
+    return Fields(**fields, parents=find_parents(sample) if unsure else None)
+
+
+def _matches(found, value) -> bool:
+    return found in (None, "") if value is None else found == value
 
 
 def to_passages(records: Iterable[dict], fields: Fields) -> Iterator[Passage]:
@@ -81,7 +114,7 @@ def to_passages(records: Iterable[dict], fields: Fields) -> Iterator[Passage]:
         text = get(record, fields.text)
         if not isinstance(text, str) or not text.strip():
             continue
-        if any(get(record, key) != value for key, value in fields.where):
+        if not all(_matches(get(record, k), value) for k, value in fields.where):
             continue
         yield Passage(
             text=text,
@@ -124,13 +157,14 @@ def qdrant_payloads(
         must=[
             models.FieldCondition(key=key, match=models.MatchValue(value=value))
             for key, value in where
+            if value is not None  # left to to_passages
         ]
     )
     offset = None
     while True:
         points, offset = client.scroll(
             collection,
-            scroll_filter=condition if where else None,
+            scroll_filter=condition if condition.must else None,
             limit=batch,
             offset=offset,
             with_payload=True,

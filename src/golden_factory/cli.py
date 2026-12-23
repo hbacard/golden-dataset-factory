@@ -11,14 +11,16 @@ from .factory import DEFAULT_MIX, BuildReport, GoldenDatasetFactory
 from .http import ServiceError
 from .llm import ChatModel, ReplyCache
 from .models import DomainProfile, Golden, load, publishable, save
-from .sources import Fields, SourceError, open_source
+from .sources import Condition, Fields, SourceError, open_source
 from .strategies import STRATEGIES
 
 
-def _condition(text: str) -> tuple[str, str | int | bool]:
+def _condition(text: str) -> Condition:
     key, sep, value = text.partition("=")
     if not (key and sep):
         raise argparse.ArgumentTypeError(f"expected FIELD=VALUE, got {text!r}")
+    if not value:
+        return key, None
     try:
         parsed = json.loads(value)
     except ValueError:
@@ -74,7 +76,8 @@ def parser() -> argparse.ArgumentParser:
         metavar="FIELD=VALUE",
         type=_condition,
         action="append",
-        help="keep only these chunks (default: the parents, if there are any)",
+        help="keep only these chunks, or with FIELD= those without this field "
+        "(default: the parents, if chunk_type says which they are)",
     )
     kept.add_argument("--all-chunks", action="store_true", help="keep every chunk")
 
@@ -175,11 +178,21 @@ def _source(args: argparse.Namespace) -> dict:
 
 
 def _describe(fields: Fields) -> str:
-    kept = " and ".join(f"{k} = {v}" for k, v in fields.where) or "all"
-    return (
-        f"text: {fields.text}, source: {fields.source or 'none'}, "
-        f"section: {fields.section or 'none'}, chunks kept: {kept}"
+    kept = " and ".join(
+        f"without {k}" if v is None else f"{k} = {v}" for k, v in fields.where
     )
+    text = (
+        f"text: {fields.text}, source: {fields.source or 'none'}, "
+        f"section: {fields.section or 'none'}, chunks kept: {kept or 'all'}"
+    )
+    if fields.parents:
+        key, value = fields.parents
+        text += (
+            "\nWarning: parents and children seem to be read together. To keep only "
+            f"the parents, add: --where {key}={value or ''}\n"
+            "To keep everything on purpose, add: --all-chunks"
+        )
+    return text
 
 
 def _progress(stage: str, done: int, total: int) -> None:

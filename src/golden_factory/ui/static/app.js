@@ -174,7 +174,9 @@ function sourceSection() {
   const change = async (changes, look = true) => {
     view.inspected = null;
     view.inspectError = '';
-    save({ source: { ...state.settings.source, ...changes } });
+    // a condition belongs to one collection or file
+    const other = ['kind', 'qdrant', 'collection', 'path'].some((name) => name in changes);
+    save({ source: { ...state.settings.source, ...(other ? { where: null } : {}), ...changes } });
     replace('source', sourceSection());
     if (look) await inspect();
   };
@@ -214,10 +216,16 @@ function inspectedPart(change) {
   if (view.inspectError) part.append(h('p', { className: 'error', role: 'alert' }, view.inspectError));
   if (view.busy === 'inspect') part.append(h('p', { className: 'soft' }, 'Reading your chunks'));
   if (found) {
-    const kept = found.fields.where.map(([k, v]) => `${k} = ${v}`).join(', ');
+    const kept = found.fields.where.map(([k, v]) => (v === null ? `there is no ${k}` : `${k} = ${v}`)).join(', ');
+    const parents = found.fields.parents;
     part.append(
       h('p', { className: 'soft' }, `${plural(found.count, 'chunk')} from ${plural(found.sources, 'file')}. Text is read from `, h('b', {}, found.fields.text),
         ', file name from ', h('b', {}, found.fields.source || 'nothing'), kept ? `. Only where ${kept}.` : '.'),
+      parents ? h('div', { className: 'advice', role: 'status' },
+        h('p', {}, h('b', {}, 'Parents and children seem to be read together.'), ' The same text would be used twice, and small children make poor questions.'),
+        h('div', { className: 'row' },
+          h('button', { type: 'button', onclick: () => change({ where: [parents] }) }, 'Keep only the parents'),
+          h('button', { type: 'button', onclick: () => change({ all_chunks: true }) }, 'Keep everything'))) : '',
       h('details', {}, h('summary', {}, 'See one chunk'),
         h('p', { className: 'soft small' }, `${found.example.source} > ${found.example.section}`),
         h('div', { className: 'extract' }, found.example.text),
