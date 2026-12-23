@@ -13,6 +13,7 @@
   <a href="https://github.com/hbacard/golden-dataset-factory/actions/workflows/ci.yml"><img src="https://github.com/hbacard/golden-dataset-factory/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="https://github.com/hbacard/golden-dataset-factory/tags"><img src="https://img.shields.io/github/v/tag/hbacard/golden-dataset-factory?label=version&color=14213d" alt="Latest version"></a>
   <img src="https://img.shields.io/badge/python-3.12%2B-14213d" alt="Python 3.12 or later">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-14213d" alt="License: Apache 2.0"></a>
 </p>
 
 <p align="center">
@@ -197,3 +198,10 @@ every push to `main` and every pull request.
 
 Hugo Bacard and Claude, an AI model by Anthropic. [CONTRIBUTORS.md](CONTRIBUTORS.md)
 says who did what, and [aidecl.yaml](aidecl.yaml) says it for machines.
+
+## License
+
+Copyright 2026 Hugo Bacard. [Apache License 2.0](LICENSE).
+
+The fonts of the interface keep their own license, the
+[SIL Open Font License 1.1](src/golden_factory/ui/static/fonts/LICENSES.txt).
