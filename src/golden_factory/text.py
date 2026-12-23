@@ -12,6 +12,27 @@ def normalize(text: str) -> str:
     return " ".join(re.findall(r"\w+", text.lower()))
 
 
+def find_quote(quote: str, text: str) -> tuple[int, int] | None:
+    """Where a quote is in the original text, whatever separates its words.
+
+    A model often changes a line break or a quotation mark while copying.
+    """
+    if (at := text.find(quote)) >= 0:
+        return at, at + len(quote)
+    words = re.findall(r"\w+", quote)
+    if not words:
+        return None
+    pattern = r"\b" + r"\W+".join(map(re.escape, words)) + r"\b"
+    match = re.search(pattern, text, re.IGNORECASE)
+    if not match:
+        return None
+    start, end = match.span()
+    # the punctuation that closes the quote belongs to it
+    closing = len(re.search(r"\W*$", quote).group())
+    end += len(re.match(r"[^\w\s]*", text[end : end + closing]).group())
+    return start, end
+
+
 def coverage(quote: str, text: str) -> float:
     """1.0 if ``quote`` is in ``text``, else the share of its word trigrams that are."""
     q, t = normalize(quote), normalize(text)

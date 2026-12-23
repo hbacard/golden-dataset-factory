@@ -33,6 +33,7 @@ from ..sources import (
 )
 from ..strategies import STRATEGIES
 from ..suggest import suggest_profile
+from ..text import find_quote
 
 SAMPLE = Path(__file__).with_name("sample.json")
 CONTEXT = 450  # characters shown around a quote
@@ -194,7 +195,7 @@ class Project:
             with self._open_source() as (_, passages):
                 for p in passages:
                     for quote, found in wanted.items():
-                        if found is None and quote in p.text:
+                        if found is None and find_quote(quote, p.text):
                             wanted[quote] = _around(p.text, quote)
         nothing = {"before": "", "after": ""}
         with self.lock:
@@ -475,10 +476,10 @@ class Project:
 
 def _around(text: str, quote: str) -> dict:
     """Text just before and after a quote, cut between words."""
-    at = text.find(quote)
-    if at < 0:
+    place = find_quote(quote, text)
+    if place is None:
         return {"before": "", "after": ""}
-    end = at + len(quote)
+    at, end = place
     before, after = text[max(0, at - CONTEXT) : at], text[end : end + CONTEXT]
     if at > CONTEXT:
         before = "… " + before.split(" ", 1)[-1]

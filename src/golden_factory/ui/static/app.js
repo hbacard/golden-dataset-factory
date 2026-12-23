@@ -457,7 +457,7 @@ function proofPart(golden) {
     h('h3', {}, golden.evidence.length > 1 ? 'Proof, both passages are needed' : 'Proof'),
     golden.evidence.map((e, i) => h('article', { className: 'passage' },
       h('div', { className: 'where' }, [e.source, e.section].filter(Boolean).join(' > ')),
-      h('p', {}, h('span', { className: 'around' }, flow(contexts?.[i]?.before || '')), h('mark', {}, flow(e.quote)), h('span', { className: 'around' }, flow(contexts?.[i]?.after || ''))))),
+      h('p', {}, h('span', { className: 'around' }, around(contexts?.[i]?.before)), h('mark', {}, flow(e.quote)), h('span', { className: 'around' }, around(contexts?.[i]?.after))))),
     contexts ? '' : h('div', {}, h('button', { type: 'button', onclick: attempt(async () => {
       state.contexts = (await api('locate')).contexts;
       if (!state.contexts[golden.id]) toast('These words are not in the chunks chosen in Set up.');
@@ -471,10 +471,17 @@ function flow(text) {
   return text.includes('```') ? text : text.replace(/([^\n])\n[ \t]*(?=[\p{L}\d`("'[<])(?!\d+[.)]\s)/gu, '$1 ');
 }
 
+// Around the quote, links are reduced to their words and drawings are left out.
+// The quote itself is untouched.
+function around(text) {
+  return flow((text || '').replace(/```mermaid[\s\S]*?(```|$)/g, '[diagram]')).replace(/!?\[([^\]]*)\]\([^)\s]*\)/g, '$1').replace(/\[([^\]]+)\]\[[\w.-]*\]/g, '$1');
+}
+
 function show(id) {
   view.current = id;
   view.rejecting = false;
   render();
+  window.scrollTo(0, 0);
 }
 
 function step(by) {
@@ -486,7 +493,7 @@ function step(by) {
 function startReject() {
   view.rejecting = true;
   render();
-  document.getElementById('why')?.focus();
+  document.getElementById('why')?.focus({ preventScroll: true });
 }
 
 async function decide({ id }, changes, advance = true) {
@@ -496,8 +503,7 @@ async function decide({ id }, changes, advance = true) {
   Object.assign(state.goldens.find((g) => g.id === id), reply.golden);
   if (!advance) return;
   const next = [...list.slice(at + 1), ...list.slice(0, at)].find((g) => status(g) === 'todo');
-  view.current = (next || list[at + 1] || list[at]).id;
-  render();
+  show((next || list[at + 1] || list[at]).id);
 }
 
 const keep = (golden) => decide(golden, { review: 'kept' });

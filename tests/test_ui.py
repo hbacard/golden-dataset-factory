@@ -158,6 +158,9 @@ def test_around():
     text = "a " * 400 + "the quote" + " b" * 400
     found = _around(text, "the quote")
     assert found["before"].startswith("… a") and found["after"].endswith("b …")
+    # the model joined two lines and changed a quotation mark
+    found = _around("Before.\nUse 'a'\n  or `b`. After.", "Use `a` or `b`.")
+    assert found["before"] == "Before.\n" and found["after"] == " After."
     assert _around("x", "missing") == {"before": "", "after": ""}
 
 
