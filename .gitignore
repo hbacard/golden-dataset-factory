@@ -32,3 +32,7 @@ config.yaml
 *.chunks.jsonl
 essai*.json*
 golden*.json*
+
+# Built packages
+/dist/
+/build/
