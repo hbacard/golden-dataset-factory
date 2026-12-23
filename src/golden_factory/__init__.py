@@ -4,6 +4,7 @@ from .factory import BuildReport, GoldenDatasetFactory
 from .filters import default_filters
 from .metrics import evaluate, is_relevant
 from .models import DomainProfile, Evidence, Fact, Golden, Passage, load, save
+from .sources import Fields
 from .strategies import COMPARISON, MULTI_HOP, SINGLE_FACT, SITUATION, QuestionStrategy
 
 __all__ = [
@@ -15,6 +16,7 @@ __all__ = [
     "DomainProfile",
     "Evidence",
     "Fact",
+    "Fields",
     "Golden",
     "GoldenDatasetFactory",
     "Passage",

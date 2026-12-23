@@ -4,6 +4,7 @@ The reason is sent back to the question writer for its next attempt.
 """
 
 import re
+import threading
 from collections.abc import Callable
 
 from .models import LLM, DomainProfile, Fact, Golden
@@ -98,21 +99,29 @@ class Answerable:
 
 
 class NotDuplicate:
-    """Reject a question whose words are nearly those of an accepted one."""
+    """Reject a question whose words are nearly those of an accepted one.
+
+    Questions that differ by a number or a reference ("pump P-12", "pump P-13")
+    are different questions, however similar the rest is.
+    """
 
     def __init__(self, threshold: float = 0.8):
         self.threshold = threshold
         self.accepted: list[set[str]] = []
+        self._lock = threading.Lock()
 
     def __call__(self, golden: Golden, facts: tuple[Fact, ...]) -> str | None:
         words = set(normalize(golden.question).split())
-        if any(
-            len(words & other) / len(words | other) >= self.threshold
-            for other in self.accepted
-        ):
-            return "near-duplicate of an accepted question"
-        self.accepted.append(words)
+        with self._lock:  # questions are written in parallel
+            if any(self._same(words, other) for other in self.accepted):
+                return "near-duplicate of an accepted question"
+            self.accepted.append(words)
         return None
+
+    def _same(self, a: set[str], b: set[str]) -> bool:
+        if any(c.isdigit() for word in a ^ b for c in word):
+            return False
+        return len(a & b) / len(a | b) >= self.threshold
 
 
 def default_filters(llm: LLM, profile: DomainProfile) -> list[Filter]:

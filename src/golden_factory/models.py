@@ -1,5 +1,6 @@
 """Data model. Nothing here refers to a database id: evidence is verbatim text."""
 
+import hashlib
 import json
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field
@@ -38,11 +39,22 @@ class Fact:
 
 @dataclass
 class Golden:
+    """One item of the dataset.
+
+    ``id`` is computed once from the question and its quotes, then stored: it
+    does not change when the question is corrected by hand.
+    """
+
     question: str
     answer: str
     type: str
     evidence: list[Evidence]
     metadata: dict = field(default_factory=dict)
+    id: str = ""
+
+    def __post_init__(self):
+        if not self.id:
+            self.id = stable_id(self.question, *(e.quote for e in self.evidence))
 
 
 @dataclass(frozen=True)
@@ -56,6 +68,12 @@ class DomainProfile:
     description: str
     personas: tuple[str, ...]
     language: str = "English"
+
+
+def stable_id(*parts: str) -> str:
+    """Short deterministic id of some texts."""
+    digest = hashlib.sha256(json.dumps(parts).encode("utf-8")).hexdigest()
+    return f"gdf-{digest[:16]}"
 
 
 def save(goldens: Iterable[Golden], path: str | Path) -> None:

@@ -1,53 +1,158 @@
-"""Passage sources: any iterable of ``Passage`` works; two adapters are provided."""
+"""Where passages come from: a file of chunks, a Qdrant collection, or any iterable."""
 
 import json
 import random
 from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 
 from .models import Passage
 
-
-def _passage(record: dict) -> Passage:
-    return Passage(
-        text=record["text"],
-        source=record.get("source_file") or record.get("source") or "",
-        section=record.get("heading_path") or "",
-    )
-
-
-def from_chunks_json(path: str | Path) -> Iterator[Passage]:
-    """BEFORE ingestion: parents of a chunkflow ``chunks.json``."""
-    for record in json.loads(Path(path).read_text(encoding="utf-8")):
-        if record["chunk_type"] == "parent":
-            yield _passage(record)
+# Usual names, by order of preference: chunkflow, LangChain, LlamaIndex, home-made.
+TEXT_KEYS = ("text", "page_content", "content", "chunk_text", "document", "body")
+SOURCE_KEYS = (
+    "source_file", "source", "metadata.source", "file_name", "metadata.file_name",
+    "filename", "file_path", "metadata.file_path", "path", "url", "metadata.url", "doc_id",
+)  # fmt: skip
+SECTION_KEYS = (
+    "heading_path", "section", "metadata.section", "heading", "title", "metadata.title",
+)  # fmt: skip
 
 
-def from_qdrant(client, collection: str, batch: int = 256) -> Iterator[Passage]:
-    """AFTER ingestion: parents of a chunkflow collection (sync ``QdrantClient``)."""
+class SourceError(ValueError):
+    """The chunks cannot be read as asked."""
+
+
+@dataclass(frozen=True)
+class Fields:
+    """Which keys of a record hold what. Dots reach nested keys: ``metadata.source``.
+
+    ``where`` keeps only the records having these values, typically the parents of
+    a parent/child collection: they are what the retriever returns.
+    """
+
+    text: str
+    source: str | None = None
+    section: str | None = None
+    where: tuple[tuple[str, str | int | bool], ...] = ()
+
+
+def get(record: dict, key: str | None):
+    """Value at a dotted key, or None."""
+    value = record
+    for part in (key or "").split("."):
+        if not isinstance(value, dict):
+            return None
+        value = value.get(part)
+    return value
+
+
+def detect_fields(records: Iterable[dict], **overrides) -> Fields:
+    """Guess the fields from a few records; ``overrides`` win over the guess."""
+    sample = list(records)
+    if not sample:
+        raise SourceError("no chunk found")
+
+    def first(keys: tuple[str, ...]) -> str | None:
+        found = (k for k in keys if any(isinstance(get(r, k), str) for r in sample))
+        return next(found, None)
+
+    kinds = {get(r, "chunk_type") for r in sample}
+    fields = {
+        "text": first(TEXT_KEYS),
+        "source": first(SOURCE_KEYS),
+        "section": first(SECTION_KEYS),
+        "where": (("chunk_type", "parent"),) if kinds & {"parent", "child"} else (),
+    } | {k: v for k, v in overrides.items() if v is not None}
+    text = fields["text"]
+    if text is None or not any(isinstance(get(r, text), str) for r in sample):
+        keys = ", ".join(sorted({k for r in sample for k in r})) or "none"
+        what = "cannot tell which field" if text is None else f"field {text!r} never"
+        raise SourceError(f"{what} holds the text of the chunks. Fields found: {keys}")
+    return Fields(**fields)
+
+
+def to_passages(records: Iterable[dict], fields: Fields) -> Iterator[Passage]:
+    """Passages of the records that match ``fields.where`` and have some text."""
+    for record in records:
+        text = get(record, fields.text)
+        if not isinstance(text, str) or not text.strip():
+            continue
+        if any(get(record, key) != value for key, value in fields.where):
+            continue
+        yield Passage(
+            text=text,
+            source=str(get(record, fields.source) or ""),
+            section=str(get(record, fields.section) or ""),
+        )
+
+
+def read_records(path: str | Path) -> list[dict]:
+    """Records of a ``.json`` list or of a ``.jsonl`` file."""
+    path = Path(path)
+    try:
+        text = path.read_text(encoding="utf-8")
+        if path.suffix.lower() in (".jsonl", ".ndjson"):
+            records = [json.loads(line) for line in text.split("\n") if line.strip()]
+        else:
+            records = json.loads(text)
+    except OSError as exc:
+        raise SourceError(f"cannot read {path}: {exc.strerror}") from None
+    except ValueError as exc:
+        raise SourceError(f"{path} is not valid JSON: {exc}") from None
+    if not isinstance(records, list) or not all(isinstance(r, dict) for r in records):
+        raise SourceError(f"{path} must contain a list of chunks, each one an object")
+    return records
+
+
+def from_file(path: str | Path, fields: Fields | None = None) -> Iterator[Passage]:
+    """BEFORE ingestion: chunks of a file, such as chunkflow's ``chunks.json``."""
+    records = read_records(path)
+    return to_passages(records, fields or detect_fields(records))
+
+
+def qdrant_payloads(
+    client, collection: str, where: tuple = (), batch: int = 256
+) -> Iterator[dict]:
+    """Payloads of a collection, page by page and without the vectors."""
     from qdrant_client import models
 
-    only_parents = models.Filter(
+    condition = models.Filter(
         must=[
-            models.FieldCondition(
-                key="chunk_type", match=models.MatchValue(value="parent")
-            )
+            models.FieldCondition(key=key, match=models.MatchValue(value=value))
+            for key, value in where
         ]
     )
     offset = None
     while True:
         points, offset = client.scroll(
             collection,
-            scroll_filter=only_parents,
+            scroll_filter=condition if where else None,
             limit=batch,
             offset=offset,
             with_payload=True,
             with_vectors=False,
         )
         for point in points:
-            yield _passage(point.payload)
+            yield point.payload or {}
         if offset is None:
             return
+
+
+def detect_qdrant_fields(client, collection: str, **overrides) -> Fields:
+    """:func:`detect_fields` on the first points of a collection."""
+    return detect_fields(
+        islice(qdrant_payloads(client, collection, batch=50), 50), **overrides
+    )
+
+
+def from_qdrant(
+    client, collection: str, fields: Fields | None = None
+) -> Iterator[Passage]:
+    """AFTER ingestion: chunks of a collection (sync ``QdrantClient``), read only."""
+    fields = fields or detect_qdrant_fields(client, collection)
+    return to_passages(qdrant_payloads(client, collection, fields.where), fields)
 
 
 def stratified_sample(

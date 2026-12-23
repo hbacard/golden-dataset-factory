@@ -1,8 +1,0 @@
-
-[dev]
-pytest
-ruff
-qdrant-client>=1.20
-
-[qdrant]
-qdrant-client>=1.20

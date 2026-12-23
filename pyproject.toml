@@ -4,15 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "golden-dataset-factory"
-version = "0.1.0"
+version = "0.2.0"
 description = "Corpus-agnostic factory of golden datasets for RAG and agentic RAG retrieval evaluation."
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = ["qdrant-client>=1.20"]
+
+[project.scripts]
+golden-factory = "golden_factory.cli:main"
 
 [project.optional-dependencies]
-qdrant = ["qdrant-client>=1.20"]
-dev = ["pytest", "ruff", "qdrant-client>=1.20"]
+dev = ["pytest", "ruff"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

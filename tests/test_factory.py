@@ -17,7 +17,7 @@ from golden_factory import (
     save,
 )
 from golden_factory.filters import NotDuplicate, no_source_reference
-from golden_factory.sources import from_chunks_json, from_qdrant, stratified_sample
+from golden_factory.sources import from_file, from_qdrant, stratified_sample
 from golden_factory.text import coverage, parse_json
 
 PROFILE = DomainProfile("test field", ("an engineer",))
@@ -150,13 +150,15 @@ def test_multi_hop_answerable_from_one_fact_is_rejected():
 
 def test_invalid_llm_replies_do_not_stop_the_build():
     goldens, report = GoldenDatasetFactory(lambda p: "sorry", PROFILE).build([A], n=2)
-    assert goldens == [] and report.rejected["facts: invalid reply"] == 1
+    assert goldens == [] and report.rejected["facts: invalid reply"] == 2
 
 
 def test_duplicates():
     f = NotDuplicate()
     assert f(q("How many retries does Zeta do?"), ()) is None
     assert f(q("how many retries does Zeta do ?"), ())
+    assert f(q("What is the maximum pressure of pump P-12?"), ()) is None
+    assert f(q("What is the maximum pressure of pump P-13?"), ()) is None
 
 
 def test_sampling_is_balanced_and_reproducible():
@@ -201,6 +203,6 @@ def test_same_passages_before_and_after_ingestion(tmp_path):
         "c",
         [qdrant.models.PointStruct(id=r["id"], vector={}, payload=r) for r in records],
     )
-    before = set(from_chunks_json(path))
+    before = set(from_file(path))
     assert len(before) == 3
-    assert set(from_qdrant(client, "c", batch=2)) == before
+    assert set(from_qdrant(client, "c")) == before

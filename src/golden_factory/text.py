@@ -30,7 +30,11 @@ def coverage(quote: str, text: str) -> float:
 
 
 def parse_json(reply: str):
-    """Parse the first JSON value of an LLM reply (code fences and prose tolerated)."""
+    """Parse the first JSON value of an LLM reply.
+
+    Code fences, prose and the ``<think>`` block of reasoning models are ignored.
+    """
+    reply = re.sub(r"<think>.*?</think>", "", reply, flags=re.DOTALL)
     decoder = json.JSONDecoder()
     for match in re.finditer(r"[\[{]", reply):
         try:

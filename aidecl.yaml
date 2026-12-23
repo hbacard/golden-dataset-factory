@@ -1,0 +1,19 @@
+schema_version: "1.0.0"
+
+project:
+  name: golden-dataset-factory
+  content_type: software
+
+ai_usage:
+  used: true
+  level: extensive
+  summary: >-
+    Code, tests and documentation were written by Claude (Anthropic) in conversation
+    with Hugo Bacard, who set the goals and the requirements.
+  tools:
+    - name: Claude Opus 5.6
+      type: agent
+
+declaration:
+  date: "2026-12-23"
+  declared_by: Hugo Bacard
