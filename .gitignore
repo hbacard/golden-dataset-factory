@@ -30,3 +30,5 @@ config.yaml
 *.project.json
 *.chunks.json
 *.chunks.jsonl
+essai*.json*
+golden*.json*
