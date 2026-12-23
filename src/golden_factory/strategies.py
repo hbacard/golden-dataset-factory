@@ -104,3 +104,5 @@ COMPARISON = QuestionStrategy(
     different_subjects,
     combines_facts=True,
 )
+
+STRATEGIES = {s.name: s for s in (SINGLE_FACT, SITUATION, MULTI_HOP, COMPARISON)}

@@ -19,6 +19,7 @@ from golden_factory import (
     load,
     save,
 )
+from golden_factory.baseline import keyword_difficulty
 from golden_factory.factory import _choose
 from golden_factory.filters import (
     Answerable,
@@ -32,6 +33,7 @@ from golden_factory.filters import (
 )
 from golden_factory.sources import from_file, from_qdrant, stratified_sample
 from golden_factory.strategies import different_subjects, same_subject
+from golden_factory.suggest import suggest_profile
 from golden_factory.text import coverage, parse_json, plain
 
 PROFILE = DomainProfile("test field", ("an engineer",))
@@ -538,3 +540,36 @@ def test_a_useless_second_fact_is_found_even_if_the_answer_mentions_it():
     golden.evidence = [Evidence("one", "a"), Evidence("two", "b")]
     assert Answerable(judge)(golden, ()) == "one of the facts is not needed to answer"
     assert "clips" in asked[0] and "clips" not in asked[1]
+
+
+def test_keyword_difficulty():
+    passages = [
+        Passage(f"word{i} common text about topic{i}", f"{i}.md") for i in range(30)
+    ]
+    easy = q("What about topic7 ?")
+    easy.evidence = [Evidence("common text about topic7", "7.md")]
+    hard = q("Quelle est cette chose ?")
+    hard.evidence = [Evidence("common text about topic9", "9.md")]
+    lost = q("Where is topic3?")
+    lost.evidence = [Evidence("this text was removed", "3.md")]
+    result = keyword_difficulty([easy, hard, lost], iter(passages))
+    assert (result.solved, result.missing, result.total) == (1, 1, 3)
+    assert keyword_difficulty([easy], []).missing == 1
+
+    golden = q("Comment faire pour que le flux ne soit pas perdu dans la session ?")
+    golden.evidence = [
+        Evidence("the stream is not lost when you leave the session", "a")
+    ]
+    assert not keyword_difficulty([golden], passages).same_language
+
+
+def test_suggest_profile():
+    seen = []
+
+    def llm(prompt):
+        seen.append(prompt)
+        return '{"about": " Pumps ", "personas": ["a technician", "", "a planner"]}'
+
+    profile = suggest_profile(llm, [A], "French")
+    assert profile == DomainProfile("Pumps", ("a technician", "a planner"), "French")
+    assert "Zeta retries" in seen[0] and "French" in seen[0]

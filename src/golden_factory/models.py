@@ -42,6 +42,7 @@ class Fact:
     subject: str
     need: str = ""
     entities: tuple[str, ...] = ()
+    context: str = ""  # text of the passage, to show the quote in its place
 
 
 @dataclass
@@ -81,6 +82,14 @@ def stable_id(*parts: str) -> str:
     """Short deterministic id of some texts."""
     digest = hashlib.sha256(json.dumps(parts).encode("utf-8")).hexdigest()
     return f"gdf-{digest[:16]}"
+
+
+KEPT, REJECTED = "kept", "rejected"
+
+
+def publishable(goldens: Iterable[Golden]) -> list[Golden]:
+    """The goldens that a person has not rejected."""
+    return [g for g in goldens if g.metadata.get("review") != REJECTED]
 
 
 def save(goldens: Iterable[Golden], path: str | Path) -> None:

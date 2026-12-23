@@ -1,11 +1,12 @@
 """Send a dataset to an evaluation tool.
 
 The JSON Lines file written by ``models.save`` is the reference; an exporter only
-translates it. Supporting another tool means adding one class with ``items`` and
-``send``, and registering it in ``EXPORTERS``.
+translates it. Supporting another tool means adding one class and registering it in
+``EXPORTERS``.
 """
 
 import base64
+import json
 import os
 from collections.abc import Callable, Mapping
 from typing import Protocol
@@ -16,17 +17,17 @@ from .models import Golden, stable_id
 
 
 class Exporter(Protocol):
-    """What the command line expects from a destination."""
+    """What the command line and the interface expect from a destination.
+
+    ``destination`` is the address of a service that ``send`` writes to. It is empty
+    for a tool that reads a file: ``dump`` gives its text and ``suffix`` its name.
+    """
 
     destination: str
+    suffix: str
 
     def items(self, goldens: list[Golden], dataset: str) -> list[dict]:
         """The goldens in the format of the tool, without sending anything."""
-
-    def send(
-        self, goldens: list[Golden], dataset: str, progress: Callable[[int, int], None]
-    ) -> None:
-        """Send the goldens."""
 
 
 class Langfuse:
@@ -34,6 +35,8 @@ class Langfuse:
 
     Sending a dataset again updates its items instead of duplicating them.
     """
+
+    suffix = ".langfuse.json"
 
     def __init__(self, env: Mapping[str, str] = os.environ, **http_options):
         self.destination = (
@@ -100,4 +103,51 @@ class Langfuse:
             progress(done, len(items))
 
 
-EXPORTERS: dict[str, Callable[[], Exporter]] = {"langfuse": Langfuse}
+class DeepEval:
+    """File for ``EvaluationDataset().add_goldens_from_json_file``."""
+
+    destination = ""
+    suffix = ".deepeval.json"
+
+    def items(self, goldens: list[Golden], dataset: str) -> list[dict]:
+        return [
+            {
+                "input": g.question,
+                "expected_output": g.answer,
+                "context": [e.quote for e in g.evidence],
+                "source_file": g.evidence[0].source if g.evidence else None,
+                "additional_metadata": {"golden_id": g.id, "type": g.type} | g.metadata,
+            }
+            for g in goldens
+        ]
+
+    def dump(self, goldens: list[Golden], dataset: str) -> str:
+        return json.dumps(self.items(goldens, dataset), ensure_ascii=False, indent=2)
+
+
+class Ragas:
+    """File for ``EvaluationDataset.from_jsonl``."""
+
+    destination = ""
+    suffix = ".ragas.jsonl"
+
+    def items(self, goldens: list[Golden], dataset: str) -> list[dict]:
+        return [
+            {
+                "user_input": g.question,
+                "reference": g.answer,
+                "reference_contexts": [e.quote for e in g.evidence],
+            }
+            for g in goldens
+        ]
+
+    def dump(self, goldens: list[Golden], dataset: str) -> str:
+        items = self.items(goldens, dataset)
+        return "".join(json.dumps(i, ensure_ascii=False) + "\n" for i in items)
+
+
+EXPORTERS: dict[str, Callable[[], Exporter]] = {
+    "langfuse": Langfuse,
+    "deepeval": DeepEval,
+    "ragas": Ragas,
+}

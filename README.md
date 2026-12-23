@@ -12,18 +12,40 @@ Python 3.12 or later, and any OpenAI-compatible model server (Ollama by default)
 
 ```bash
 uv sync    # or: pip install -e .
+uv run golden-factory ui
+```
 
+Your browser opens on three steps:
+
+1. **Set up**: your Qdrant collection, a file of chunks or the sample; who asks the
+   questions; which model writes them.
+2. **Review**: each question faces its proof, highlighted in the original text. Keep,
+   correct, reject or delete it. What you keep and reject guides the next ones.
+3. **Export**: Langfuse, DeepEval, Ragas or a JSONL file, with a test of how many
+   questions plain keyword search already solves.
+
+*Reject* leaves a question out of the exports and tells the writer what to avoid;
+*Delete* removes it from the file. Neither comes back in the next batch.
+
+The interface runs on your computer only. `golden-factory ui my.jsonl` opens an
+existing dataset, including one made with the command line.
+
+## In a terminal
+
+```bash
 # 1. Check what will be read. No model is called.
 uv run golden-factory inspect --qdrant http://localhost:6333 --collection docs_rag
 
-# 2. Write 10 questions, and read them.
+# 2. Write 10 questions.
 uv run golden-factory build --qdrant http://localhost:6333 --collection docs_rag \
     --about "Maintenance manuals of industrial pumps" \
     --persona "a technician on site" --persona "a maintenance planner" \
     --language French --model gemma4 -n 10 -o pumps.jsonl
 
-# 3. Happy with them? Ask for more, then send them to Langfuse.
-uv run golden-factory build ... -n 300 -o pumps.jsonl --overwrite
+# 3. Read them, and ask for more.
+uv run golden-factory ui pumps.jsonl
+
+# 4. Give them away, without the rejected ones.
 uv run golden-factory export pumps.jsonl --to langfuse --name pumps/search
 ```
 
@@ -58,9 +80,12 @@ and your users do not share a language, `--language` is the language of your use
 **Interruptions.** Replies are recorded in `pumps.cache.jsonl`. Run the same command
 again to continue without paying twice. This file contains parts of your corpus.
 
-**Secrets** are read from the environment only: `QDRANT_API_KEY`,
-`LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, and `LANGFUSE_BASE_URL` for a
-self-hosted Langfuse.
+**Files.** Next to `pumps.jsonl`, the interface keeps `pumps.project.json`: your
+settings and the text around the quotes, never a key.
+
+**Secrets** are read from the environment only (`uv run --env-file .env ...`):
+`QDRANT_API_KEY`, `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, and
+`LANGFUSE_BASE_URL` for a self-hosted Langfuse.
 
 ## How it works
 
@@ -109,7 +134,7 @@ hit@k, recall@k, precision@k and MRR are computed without a model. See
 - **Another type of question**: a `QuestionStrategy`, an instruction and a way to
   choose facts.
 - **Another check**: a function `(golden, facts) -> None | reason`.
-- **Another evaluation tool**: a class with `items` and `send`, in `exporters.py`.
+- **Another evaluation tool**: a class in `exporters.py`.
 
 ## Limits
 

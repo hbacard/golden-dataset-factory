@@ -9,7 +9,16 @@ from dataclasses import dataclass, field
 from itertools import islice
 
 from .filters import Filter, default_filters
-from .models import LLM, DomainProfile, Evidence, Fact, Golden, Passage
+from .models import (
+    KEPT,
+    LLM,
+    REJECTED,
+    DomainProfile,
+    Evidence,
+    Fact,
+    Golden,
+    Passage,
+)
 from .sources import stratified_sample
 from .strategies import MULTI_HOP, SINGLE_FACT, SITUATION, QuestionStrategy
 from .text import coverage, normalize, parse_json, plain
@@ -22,6 +31,7 @@ NOT_JSON = "Your previous reply was not the requested JSON.\n"
 
 # (stage, done, total), called from the thread that runs ``build``
 Progress = Callable[[str, int, int], None]
+OnGolden = Callable[[Golden, tuple[Fact, ...]], None]
 
 
 @dataclass
@@ -77,6 +87,8 @@ class GoldenDatasetFactory:
         Number of passages or questions processed at the same time.
     progress : Progress | None
         Called after each passage and each question.
+    on_golden : OnGolden | None
+        Called with each accepted question and its facts, as soon as it is ready.
     """
 
     def __init__(
@@ -93,6 +105,7 @@ class GoldenDatasetFactory:
         seed: int = 0,
         concurrency: int = 4,
         progress: Progress | None = None,
+        on_golden: OnGolden | None = None,
     ):
         self.llm = llm
         self.profile = profile
@@ -107,21 +120,36 @@ class GoldenDatasetFactory:
         self.rng = random.Random(seed)
         self.concurrency = concurrency
         self.progress = progress or (lambda stage, done, total: None)
+        self.on_golden = on_golden or (lambda golden, facts: None)
+        self._taste = ""
 
     def build(
         self,
         passages: Iterable[Passage],
         n: int,
         n_passages: int | None = None,
+        existing: Iterable[Golden] = (),
+        used_quotes: Iterable[str] = (),
         **sampling,
     ) -> tuple[list[Golden], BuildReport]:
         """Produce up to ``n`` goldens; ``sampling`` goes to ``stratified_sample``.
 
         ``n_passages`` defaults to twice ``n``: many facts do not make a question.
+
+        To add to a dataset, pass its goldens as ``existing``: their quotes are not
+        used again, and what a person kept or rejected guides the writer. Quotes of
+        deleted questions go in ``used_quotes``. Change ``seed`` to read other passages.
         """
+        existing = list(existing)
+        self._taste = _taste(existing)
+        for check in self.filters:
+            if remember := getattr(check, "remember", None):
+                remember(existing)
         report = BuildReport(requested=split_target(n, self.mix))
         sampling.setdefault("together", 1 + any(s.combines_facts for s in self.mix))
-        sample = stratified_sample(passages, n_passages or 2 * n, self.rng, **sampling)
+        wanted = n_passages or 2 * n
+        sampling.setdefault("per_stratum", max(5, wanted // 10))
+        sample = stratified_sample(passages, wanted, self.rng, **sampling)
         report.passages = len(sample)
 
         facts: list[Fact] = []
@@ -133,8 +161,11 @@ class GoldenDatasetFactory:
         report.facts = len(facts)
 
         goldens: list[Golden] = []
-        used: set[str] = set()  # quotes: the same fact makes only one question
-        per_source: Counter = Counter()
+        # The same fact makes only one question.
+        used = set(used_quotes) | {e.quote for g in existing for e in g.evidence}
+        per_source = Counter(
+            s for g in existing for s in {e.source for e in g.evidence}
+        )
         missing = 0
         # Two-fact questions first: what the corpus cannot give is made up for by the
         # other types.
@@ -165,6 +196,7 @@ class GoldenDatasetFactory:
                         per_source.update({f.evidence.source for f in group})
                         goldens.append(golden)
                         report.accepted[strategy.name] += 1
+                        self.on_golden(golden, group)
                         self.progress("questions accepted", len(goldens), n)
             missing += target - report.accepted[strategy.name]
         return goldens, report
@@ -235,7 +267,9 @@ class GoldenDatasetFactory:
                 refused["facts: subject not in the text"] += 1
             else:
                 evidence = Evidence(quote, passage.source, passage.section)
-                facts.append(Fact(statement, evidence, subject, need, entities))
+                facts.append(
+                    Fact(statement, evidence, subject, need, entities, passage.text)
+                )
         return facts, refused
 
     def write(
@@ -263,6 +297,7 @@ class GoldenDatasetFactory:
                     f"Exact words: {plain(f.evidence.quote)}\n"
                     for f in facts
                 )
+                + self._taste
                 + feedback
                 + f"Write both the question and the answer in {language}.\n"
                 'Reply with JSON only: {"question": "...", "answer": "..."}'
@@ -315,6 +350,22 @@ def _facts(reply) -> list[tuple[str, str, str, str, tuple[str, ...]]]:
         )
         for i in reply
     ]
+
+
+def _taste(goldens: list[Golden], limit: int = 6) -> str:
+    """What the person kept and rejected, as advice to the writer."""
+    kept = [g for g in goldens if g.metadata.get("review") == KEPT][-limit:]
+    rejected = [g for g in goldens if g.metadata.get("review") == REJECTED][-limit:]
+    advice = ""
+    if kept:
+        advice += "Questions the user liked. Follow their style, not their subject:\n"
+        advice += "".join(f"- {g.question}\n" for g in kept)
+    if rejected:
+        advice += "Questions the user refused. Do not repeat their faults:\n"
+        for g in rejected:
+            reason = g.metadata.get("reject_reason") or "not useful"
+            advice += f"- {g.question} ({reason})\n"
+    return advice
 
 
 def _choose(

@@ -289,6 +289,11 @@ class NotDuplicate:
         self.accepted: list[set[str]] = []
         self._lock = threading.Lock()
 
+    def remember(self, goldens: list[Golden]) -> None:
+        """Compare new questions with these ones too."""
+        with self._lock:
+            self.accepted.extend(set(normalize(g.question).split()) for g in goldens)
+
     def __call__(self, golden: Golden, facts: tuple[Fact, ...]) -> str | None:
         words = set(normalize(golden.question).split())
         with self._lock:  # questions are written in parallel

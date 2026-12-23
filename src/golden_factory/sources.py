@@ -1,8 +1,10 @@
 """Where passages come from: a file of chunks, a Qdrant collection, or any iterable."""
 
 import json
+import os
 import random
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
@@ -153,6 +155,64 @@ def from_qdrant(
     """AFTER ingestion: chunks of a collection (sync ``QdrantClient``), read only."""
     fields = fields or detect_qdrant_fields(client, collection)
     return to_passages(qdrant_payloads(client, collection, fields.where), fields)
+
+
+@contextmanager
+def open_qdrant(url: str):
+    """Sync client of a server, or of the directory of an embedded Qdrant."""
+    from qdrant_client import QdrantClient
+
+    remote = url.startswith(("http://", "https://"))
+    if not remote and not Path(url).is_dir():
+        raise SourceError(f"{url} is neither an http(s) address nor a directory")
+    try:
+        client = (
+            QdrantClient(url=url, api_key=os.environ.get("QDRANT_API_KEY"))
+            if remote
+            else QdrantClient(path=url)
+        )
+    except Exception as exc:  # noqa: BLE001 - the client has no common error class
+        raise SourceError(f"cannot open Qdrant at {url}: {exc}") from None
+    try:
+        yield client
+    finally:
+        client.close()
+
+
+def qdrant_collections(client, url: str) -> list[str]:
+    """Names of the collections."""
+    try:
+        return sorted(c.name for c in client.get_collections().collections)
+    except Exception as exc:  # noqa: BLE001
+        raise SourceError(f"Qdrant does not answer at {url} ({exc})") from None
+
+
+@contextmanager
+def open_source(
+    chunks: str | Path | None = None,
+    qdrant: str | None = None,
+    collection: str | None = None,
+    **overrides,
+) -> Iterator[tuple[Fields, Iterator[Passage]]]:
+    """Fields and passages of a file (``chunks``) or of a ``qdrant`` collection.
+
+    ``overrides`` go to :func:`detect_fields`.
+    """
+    if chunks:
+        records = read_records(chunks)
+        fields = detect_fields(records, **overrides)
+        yield fields, to_passages(records, fields)
+        return
+    if not (qdrant and collection):
+        raise SourceError("choose a file of chunks, or a Qdrant address and collection")
+    with open_qdrant(qdrant) as client:
+        names = qdrant_collections(client, qdrant)
+        if collection not in names:
+            raise SourceError(
+                f"no collection {collection!r}. Found: {', '.join(names) or 'none'}"
+            )
+        fields = detect_qdrant_fields(client, collection, **overrides)
+        yield fields, from_qdrant(client, collection, fields)
 
 
 def stratified_sample(

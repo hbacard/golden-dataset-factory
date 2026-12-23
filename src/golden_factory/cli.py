@@ -1,30 +1,18 @@
-"""Command line: ``golden-factory inspect | build | export``."""
+"""Command line: ``golden-factory ui | inspect | build | export``."""
 
 import argparse
 import json
 import os
 import sys
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 
 from .exporters import EXPORTERS
 from .factory import DEFAULT_MIX, BuildReport, GoldenDatasetFactory
 from .http import ServiceError
 from .llm import ChatModel, ReplyCache
-from .models import DomainProfile, Passage, load, save
-from .sources import (
-    Fields,
-    SourceError,
-    detect_fields,
-    detect_qdrant_fields,
-    from_file,
-    from_qdrant,
-    read_records,
-)
-from .strategies import COMPARISON, MULTI_HOP, SINGLE_FACT, SITUATION
-
-STRATEGIES = {s.name: s for s in (SINGLE_FACT, SITUATION, MULTI_HOP, COMPARISON)}
+from .models import DomainProfile, Golden, load, publishable, save
+from .sources import Fields, SourceError, open_source
+from .strategies import STRATEGIES
 
 
 def _condition(text: str) -> tuple[str, str | int | bool]:
@@ -150,56 +138,40 @@ def parser() -> argparse.ArgumentParser:
     )
     build.add_argument("--seed", type=int, default=0)
 
-    export = commands.add_parser("export", help="send a dataset to an evaluation tool")
+    ui = commands.add_parser("ui", help="do all this in your browser")
+    ui.add_argument(
+        "dataset", type=Path, nargs="?", default=Path("goldens.jsonl"),
+        help="dataset to create or to review (default: goldens.jsonl)",
+    )  # fmt: skip
+    ui.add_argument("--port", type=int, default=8765)
+    ui.add_argument("--no-browser", action="store_true", help="only print the address")
+
+    export = commands.add_parser("export", help="give a dataset to an evaluation tool")
     export.add_argument("dataset", type=Path, help="file written by build")
     export.add_argument("--to", choices=sorted(EXPORTERS), required=True)
     export.add_argument("--name", help="name of the dataset there (default: file name)")
     export.add_argument(
         "--dry-run", action="store_true", help="print the items, send nothing"
     )
+    export.add_argument(
+        "-o", "--output", type=Path, metavar="FILE", help="file to write, for a tool "
+        "that reads files (default: next to the dataset)",
+    )  # fmt: skip
     return main_parser
 
 
-@contextmanager
-def open_source(args: argparse.Namespace) -> Iterator[tuple[Fields, Iterator[Passage]]]:
-    """Fields and passages of the source chosen on the command line."""
-    overrides = {
+def _source(args: argparse.Namespace) -> dict:
+    """Arguments of ``open_source`` chosen on the command line."""
+    where = () if args.all_chunks else tuple(args.where) if args.where else None
+    return {
+        "chunks": args.chunks,
+        "qdrant": args.qdrant,
+        "collection": args.collection,
         "text": args.text_field,
         "source": args.source_field,
         "section": args.section_field,
-        "where": () if args.all_chunks else tuple(args.where) if args.where else None,
+        "where": where,
     }
-    if args.chunks:
-        fields = detect_fields(read_records(args.chunks), **overrides)
-        yield fields, from_file(args.chunks, fields)
-        return
-    if not args.collection:
-        raise SourceError("--qdrant needs --collection")
-    from qdrant_client import QdrantClient
-
-    remote = args.qdrant.startswith(("http://", "https://"))
-    if not remote and not Path(args.qdrant).is_dir():
-        raise SourceError(
-            f"{args.qdrant} is neither an http(s) address nor a directory"
-        )
-    client = (
-        QdrantClient(url=args.qdrant, api_key=os.environ.get("QDRANT_API_KEY"))
-        if remote
-        else QdrantClient(path=args.qdrant)
-    )
-    try:
-        try:
-            names = [c.name for c in client.get_collections().collections]
-        except Exception as exc:  # noqa: BLE001 - the client has no common error class
-            raise SourceError(f"cannot read Qdrant at {args.qdrant}: {exc}") from None
-        if args.collection not in names:
-            raise SourceError(
-                f"no collection {args.collection!r}. Found: {', '.join(names) or 'none'}"
-            )
-        fields = detect_qdrant_fields(client, args.collection, **overrides)
-        yield fields, from_qdrant(client, args.collection, fields)
-    finally:
-        client.close()
 
 
 def _describe(fields: Fields) -> str:
@@ -217,7 +189,7 @@ def _progress(stage: str, done: int, total: int) -> None:
 
 
 def _inspect(args: argparse.Namespace) -> int:
-    with open_source(args) as (fields, passages):
+    with open_source(**_source(args)) as (fields, passages):
         print(_describe(fields))
         count, sources, example = 0, set(), None
         for p in passages:
@@ -285,7 +257,7 @@ def _build(args: argparse.Namespace) -> int:
     servers = " and ".join(dict.fromkeys((args.base_url, judge_url)))
     print(f"Chunks are sent to {servers}", file=sys.stderr)
     try:
-        with open_source(args) as (fields, passages):
+        with open_source(**_source(args)) as (fields, passages):
             print(_describe(fields), file=sys.stderr)
             goldens, report = factory.build(passages, args.n, args.passages)
     except (ServiceError, KeyboardInterrupt) as exc:
@@ -303,29 +275,53 @@ def _build(args: argparse.Namespace) -> int:
     return 0
 
 
-def _export(args: argparse.Namespace) -> int:
+def _load(path: Path) -> list[Golden]:
     try:
-        goldens = load(args.dataset)
+        return load(path)
     except OSError as exc:
-        raise SourceError(f"cannot read {args.dataset}: {exc.strerror}") from None
+        raise SourceError(f"cannot read {path}: {exc.strerror}") from None
     except (ValueError, KeyError, TypeError):
-        raise SourceError(f"{args.dataset} was not written by build") from None
+        raise SourceError(f"{path} was not written by build") from None
+
+
+def _export(args: argparse.Namespace) -> int:
+    goldens = publishable(_load(args.dataset))
     name = args.name or args.dataset.stem
     exporter = EXPORTERS[args.to]()
     if args.dry_run:
         print(json.dumps(exporter.items(goldens, name), ensure_ascii=False, indent=2))
-        return 0
-    exporter.send(goldens, name, lambda d, t: _progress("items sent", d, t))
-    print(f"{len(goldens)} items sent to {name!r} on {exporter.destination}")
+    elif exporter.destination:
+        exporter.send(goldens, name, lambda d, t: _progress("items sent", d, t))
+        print(f"{len(goldens)} items sent to {name!r} on {exporter.destination}")
+    else:
+        output = args.output or args.dataset.with_suffix(exporter.suffix)
+        if output.exists() and not args.output:
+            raise SourceError(f"{output} exists: name another file with -o")
+        output.write_text(exporter.dump(goldens, name), encoding="utf-8")
+        print(f"{len(goldens)} items written to {output}")
+    return 0
+
+
+def _ui(args: argparse.Namespace) -> int:
+    from .ui import serve
+
+    if args.dataset.exists():
+        _load(args.dataset)  # refuse now a file that is not a dataset
+    elif not args.dataset.resolve().parent.is_dir():
+        raise SourceError(f"directory {args.dataset.parent} does not exist")
+    try:
+        serve(args.dataset, args.port, open_browser=not args.no_browser)
+    except OSError as exc:
+        raise SourceError(f"cannot use port {args.port}: {exc.strerror}") from None
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     """Entry point; returns the exit code."""
     args = parser().parse_args(argv)
-    command = {"inspect": _inspect, "build": _build, "export": _export}[args.command]
+    commands = {"inspect": _inspect, "build": _build, "export": _export, "ui": _ui}
     try:
-        return command(args)
+        return commands[args.command](args)
     except (SourceError, ServiceError) as exc:
         print(f"golden-factory: {exc}", file=sys.stderr)
         return 2
