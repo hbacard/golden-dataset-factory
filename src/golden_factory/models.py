@@ -30,10 +30,17 @@ class Evidence:
 
 @dataclass(frozen=True)
 class Fact:
-    """A self-contained statement backed by a verbatim quote."""
+    """A self-contained statement backed by a verbatim quote.
+
+    ``subject`` is the name a question must contain to be understood alone.
+    ``need`` is the problem of someone who does not know the fact yet: a question
+    written from the answer sounds like an exam, one written from a need does not.
+    """
 
     statement: str
     evidence: Evidence
+    subject: str
+    need: str = ""
     entities: tuple[str, ...] = ()
 
 

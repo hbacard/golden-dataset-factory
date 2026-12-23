@@ -29,6 +29,16 @@ def coverage(quote: str, text: str) -> float:
     )
 
 
+_INLINE_LINK = re.compile(r"!?\[([^\]]*)\]\([^)\s]*\)")
+_REFERENCE_LINK = re.compile(r"\[([^\]]+)\]\[(?:[\w.\-]*[A-Za-z][\w.\-]*)?\]")
+
+
+def plain(text: str, keep_label: bool = True) -> str:
+    """Markdown links replaced by their label, or removed."""
+    label = r"\1" if keep_label else ""
+    return _REFERENCE_LINK.sub(label, _INLINE_LINK.sub(label, text))
+
+
 def parse_json(reply: str):
     """Parse the first JSON value of an LLM reply.
 

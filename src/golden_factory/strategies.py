@@ -1,9 +1,10 @@
 """Question types. A new type is one more ``QuestionStrategy``: no code elsewhere."""
 
 import random
-from collections import defaultdict
+from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from itertools import combinations
 
 from .models import Fact
 from .text import normalize
@@ -13,11 +14,15 @@ Selector = Callable[[list[Fact], random.Random], Iterator[tuple[Fact, ...]]]
 
 @dataclass(frozen=True)
 class QuestionStrategy:
-    """``select`` picks the facts, ``instruction`` says which question to ask."""
+    """``select`` picks the facts, ``instruction`` says which question to ask.
+
+    ``combines_facts`` asks the factory to read several passages per file.
+    """
 
     name: str
     instruction: str
     select: Selector
+    combines_facts: bool = False
 
 
 def one_fact(facts: list[Fact], rng: random.Random) -> Iterator[tuple[Fact, ...]]:
@@ -25,37 +30,50 @@ def one_fact(facts: list[Fact], rng: random.Random) -> Iterator[tuple[Fact, ...]
         yield (fact,)
 
 
-def linked_pairs(
+def _pairs(facts: list[Fact], max_share: float) -> Iterator[tuple[Fact, Fact, bool]]:
+    """Pairs of facts from different sections, with whether they share an entity.
+
+    Entities found in more than ``max_share`` of the facts link everything to
+    everything and are ignored. No embedding is used, so the evaluated retriever
+    does not choose its own exam.
+    """
+    names = [
+        {normalize(e) for e in f.entities} - {"", normalize(f.subject)} for f in facts
+    ]
+    count = Counter(name for entities in names for name in entities)
+    limit = max(2, int(max_share * len(facts)))
+    for (a, names_a), (b, names_b) in combinations(zip(facts, names, strict=True), 2):
+        places = {(f.evidence.source, f.evidence.section) for f in (a, b)}
+        if len(places) == 2 and a.evidence.quote != b.evidence.quote:
+            yield a, b, any(count[name] <= limit for name in names_a & names_b)
+
+
+def same_subject(
     facts: list[Fact], rng: random.Random, max_share: float = 0.2
 ) -> Iterator[tuple[Fact, ...]]:
-    """Pairs of facts from different sections that share a *rare* entity.
+    """Pairs about one subject that share an entity.
 
-    Entities found in more than ``max_share`` of the facts (the product name,
-    say) link everything to everything and are ignored. No embedding is used, so
-    the evaluated retriever does not choose its own exam.
+    Without a link the two facts can only be glued together ("how does Zeta log,
+    while keeping names unchanged?"), so such pairs are left out.
     """
-    by_entity: dict[str, list[Fact]] = defaultdict(list)
-    for fact in facts:
-        for entity in {normalize(e) for e in fact.entities} - {""}:
-            by_entity[entity].append(fact)
-    limit = max(2, int(max_share * len(facts)))
-    seen: set[frozenset[str]] = set()
-    pairs = []
-    for entity in sorted(by_entity):
-        group = by_entity[entity]
-        if len(group) > limit:
-            continue
-        for i, a in enumerate(group):
-            for b in group[i + 1 :]:
-                same_place = (a.evidence.source, a.evidence.section) == (
-                    b.evidence.source,
-                    b.evidence.section,
-                )
-                key = frozenset((a.evidence.quote, b.evidence.quote))
-                if same_place or len(key) < 2 or key in seen:
-                    continue
-                seen.add(key)
-                pairs.append((a, b))
+    pairs = [
+        (a, b)
+        for a, b, share_entity in _pairs(facts, max_share)
+        if share_entity and normalize(a.subject) == normalize(b.subject)
+    ]
+    rng.shuffle(pairs)
+    yield from pairs
+
+
+def different_subjects(
+    facts: list[Fact], rng: random.Random, max_share: float = 0.2
+) -> Iterator[tuple[Fact, ...]]:
+    """Pairs about two subjects that share an entity: something to compare."""
+    pairs = [
+        (a, b)
+        for a, b, share_entity in _pairs(facts, max_share)
+        if share_entity and normalize(a.subject) != normalize(b.subject)
+    ]
     rng.shuffle(pairs)
     yield from pairs
 
@@ -67,20 +85,22 @@ SINGLE_FACT = QuestionStrategy(
 )
 SITUATION = QuestionStrategy(
     "situation",
-    "Describe in one sentence the concrete problem or goal the person has, then ask "
-    "what to do. Use the person's own words: avoid the wording of the fact, but keep "
-    "the proper names needed to know what is being asked about.",
+    "Start from the need: tell the problem as the person lives it, then ask how to "
+    "solve it. The person has never heard of the solution: never name the function, "
+    "class, setting or value that is the answer.",
     one_fact,
 )
 MULTI_HOP = QuestionStrategy(
     "multi_hop",
     "Ask one natural question that can only be answered by combining ALL the facts. "
-    "Do not ask two questions joined by 'and'.",
-    linked_pairs,
+    "The answer to one fact must be needed to use the other.",
+    same_subject,
+    combines_facts=True,
 )
 COMPARISON = QuestionStrategy(
     "comparison",
     "Ask how the things described by the facts differ on one precise criterion that "
     "ALL the facts address.",
-    linked_pairs,
+    different_subjects,
+    combines_facts=True,
 )

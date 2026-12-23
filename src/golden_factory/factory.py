@@ -12,7 +12,7 @@ from .filters import Filter, default_filters
 from .models import LLM, DomainProfile, Evidence, Fact, Golden, Passage
 from .sources import stratified_sample
 from .strategies import MULTI_HOP, SINGLE_FACT, SITUATION, QuestionStrategy
-from .text import coverage, normalize, parse_json
+from .text import coverage, normalize, parse_json, plain
 
 log = logging.getLogger(__name__)
 
@@ -67,6 +67,11 @@ class GoldenDatasetFactory:
         Attempts per question; the reason of a rejection is fed to the next one.
     min_quote_words : int
         Shorter quotes are refused: they would match unrelated passages.
+    max_quote_words : int
+        Longer quotes are refused: they hold several facts, and so would the question.
+    max_tries : int
+        Groups of facts tried per requested question before giving up, so that a
+        type the corpus does not suit cannot consume calls without end.
     concurrency : int
         Number of passages or questions processed at the same time.
     progress : Progress | None
@@ -80,8 +85,10 @@ class GoldenDatasetFactory:
         mix: dict[QuestionStrategy, float] | None = None,
         filters: list[Filter] | None = None,
         judge: LLM | None = None,
-        attempts: int = 2,
-        min_quote_words: int = 5,
+        attempts: int = 3,
+        min_quote_words: int = 8,
+        max_quote_words: int = 60,
+        max_tries: int = 4,
         seed: int = 0,
         concurrency: int = 4,
         progress: Progress | None = None,
@@ -94,6 +101,8 @@ class GoldenDatasetFactory:
         )
         self.attempts = attempts
         self.min_quote_words = min_quote_words
+        self.max_quote_words = max_quote_words
+        self.max_tries = max_tries
         self.rng = random.Random(seed)
         self.concurrency = concurrency
         self.progress = progress or (lambda stage, done, total: None)
@@ -105,9 +114,13 @@ class GoldenDatasetFactory:
         n_passages: int | None = None,
         **sampling,
     ) -> tuple[list[Golden], BuildReport]:
-        """Produce up to ``n`` goldens; ``sampling`` goes to ``stratified_sample``."""
+        """Produce up to ``n`` goldens; ``sampling`` goes to ``stratified_sample``.
+
+        ``n_passages`` defaults to twice ``n``: many facts do not make a question.
+        """
         report = BuildReport(requested=split_target(n, self.mix))
-        sample = stratified_sample(passages, n_passages or n, self.rng, **sampling)
+        sampling.setdefault("together", 1 + any(s.combines_facts for s in self.mix))
+        sample = stratified_sample(passages, n_passages or 2 * n, self.rng, **sampling)
         report.passages = len(sample)
 
         facts: list[Fact] = []
@@ -119,23 +132,36 @@ class GoldenDatasetFactory:
         report.facts = len(facts)
 
         goldens: list[Golden] = []
-        for strategy in self.mix:
-            groups = strategy.select(facts, self.rng)
+        used: set[tuple[str, ...]] = set()  # the same fact makes only one question
+        missing = 0
+        # Two-fact questions first: what the corpus cannot give is made up for by the
+        # other types.
+        for strategy in sorted(self.mix, key=lambda s: not s.combines_facts):
             target = report.requested[strategy.name]
+            if not strategy.combines_facts:
+                target += missing
+                missing = 0
+            groups = islice(
+                (g for g in strategy.select(facts, self.rng) if _key(g) not in used),
+                self.max_tries * target,
+            )
             # Each wave asks for what is still missing, so nothing is written in vain.
-            while missing := target - report.accepted[strategy.name]:
+            while left := target - report.accepted[strategy.name]:
                 wave = [
                     (strategy, group, self.rng.choice(self.profile.personas))
-                    for group in islice(groups, missing)
+                    for group in islice(groups, left)
                 ]
                 if not wave:
                     break  # not enough facts: visible in the report
-                for golden, refused in self._parallel(self.write, wave):
+                results = self._parallel(self.write, wave)
+                for (_, group, _), (golden, refused) in zip(wave, results, strict=True):
                     report.rejected.update(refused)
                     if golden:
+                        used.add(_key(group))
                         goldens.append(golden)
                         report.accepted[strategy.name] += 1
                         self.progress("questions accepted", len(goldens), n)
+            missing += target - report.accepted[strategy.name]
         return goldens, report
 
     def _parallel(self, function: Callable, calls: list[tuple]) -> Iterator:
@@ -154,15 +180,24 @@ class GoldenDatasetFactory:
             "Extract up to 3 facts from the text that a professional would need one "
             "day: a behaviour, a constraint, a value, a cause, a procedure, a trade-off. "
             "Ignore tables of contents, navigation, licences, acknowledgements and "
-            "generalities. Return [] if nothing qualifies.\n"
+            "generalities, and rows of tables. Return [] if nothing qualifies.\n"
+            "- subject: the product, library, organisation or rule the fact belongs to, "
+            "copied from the source line or the text. Someone who has NOT read the text "
+            "must already know this name: 'LocalStack', not 'the container' and not the "
+            "name of a function or class.\n"
+            "- need: the problem or goal of someone who does not know the fact, in "
+            "their own words, without naming the function, setting or value that "
+            "solves it.\n"
             "- statement: understandable alone, with the full name of the thing it is "
             "about (never 'it', 'this method', 'the document').\n"
             "- quote: ONE contiguous span copied character by character from the text, "
-            "enough to prove the statement.\n"
+            "one sentence, two at most, enough to prove the whole statement. If the "
+            "essential part is missing from the text, skip the fact.\n"
             "- entities: the specific names involved (tools, parameters, concepts).\n"
             f"Source: {passage.source} > {passage.section}\n"
             f"<text>\n{passage.text}\n</text>\n"
-            'Reply with JSON only: [{"statement": "", "quote": "", "entities": [""]}]'
+            'Reply with JSON only: [{"subject": "", "need": "", "statement": "", '
+            '"quote": "", "entities": [""]}]'
         )
         refused: Counter = Counter()
         items = []
@@ -175,14 +210,24 @@ class GoldenDatasetFactory:
                 log.debug("unusable facts for %s: %s", passage.source, exc)
                 refused["facts: invalid reply"] += 1
         facts = []
-        for statement, quote, entities in items:
-            if len(normalize(quote).split()) < self.min_quote_words:
+        known = f" {normalize(f'{passage.source} {passage.section} {passage.text}')} "
+        for subject, need, statement, quote, entities in items:
+            length = len(normalize(plain(quote)).split())
+            if quote.count("|") > 1:
+                refused["facts: table row, unreadable without its header"] += 1
+            elif length < self.min_quote_words:
                 refused["facts: quote too short"] += 1
+            elif length > self.max_quote_words:
+                refused["facts: quote too long"] += 1
+            elif len(normalize(plain(quote, keep_label=False)).split()) < 4:
+                refused["facts: only links"] += 1
             elif coverage(quote, passage.text) < 1:
                 refused["facts: quote not verbatim"] += 1
+            elif not subject.strip() or f" {normalize(subject)} " not in known:
+                refused["facts: subject not in the text"] += 1
             else:
                 evidence = Evidence(quote, passage.source, passage.section)
-                facts.append(Fact(statement, evidence, entities))
+                facts.append(Fact(statement, evidence, subject, need, entities))
         return facts, refused
 
     def write(
@@ -191,23 +236,34 @@ class GoldenDatasetFactory:
         """Write one question about ``facts``, retrying with the reason of refusal."""
         refused: Counter = Counter()
         feedback = ""
+        names = " and ".join(dict.fromkeys(f.subject for f in facts))
+        language = self.profile.language
         for _ in range(self.attempts):
             prompt = (
                 f"[QUESTION] Field: {self.profile.description}\n"
                 f"You are {persona}. You have a need and ask a colleague for help.\n"
                 f"{strategy.instruction}\n"
-                "Name explicitly what you are asking about. Do not reveal the answer "
-                "in the question.\n"
-                + "".join(f"Fact: {f.statement}\n" for f in facts)
+                "- Ask ONE thing, in at most 35 words.\n"
+                f"- Name {names} in the question.\n"
+                "- Keep technical terms and names as they are, do not translate them.\n"
+                "- Do not reveal the answer in the question.\n"
+                "- Answer the question, no more: leave out what it does not ask. Use only "
+                "what the exact words say.\n"
+                + "".join(
+                    f"Fact about {f.subject}: {plain(f.statement)}\n"
+                    f"Need: {f.need}\n"
+                    f"Exact words: {plain(f.evidence.quote)}\n"
+                    for f in facts
+                )
                 + feedback
-                + f"Write in {self.profile.language}. "
-                'Reply with JSON only: {"question": "", "answer": ""}'
+                + f"Write both the question and the answer in {language}.\n"
+                'Reply with JSON only: {"question": "...", "answer": "..."}'
             )
             try:
                 reply = parse_json(self.llm(prompt))
                 golden = Golden(
-                    question=str(reply["question"]).strip(),
-                    answer=str(reply["answer"]).strip(),
+                    question=plain(str(reply["question"])).strip(),
+                    answer=plain(str(reply["answer"])).strip(),
                     type=strategy.name,
                     evidence=[f.evidence for f in facts],
                     metadata={"persona": persona},
@@ -236,15 +292,25 @@ class GoldenDatasetFactory:
         return None, None
 
 
-def _facts(reply) -> list[tuple[str, str, tuple[str, ...]]]:
+def _facts(reply) -> list[tuple[str, str, str, str, tuple[str, ...]]]:
     """Read facts from parsed JSON; small models often wrap the list in an object."""
     if isinstance(reply, dict):
         lists = [v for v in reply.values() if isinstance(v, list)]
         reply = [reply] if "statement" in reply else lists[0] if lists else reply
     return [
-        (str(i["statement"]), str(i["quote"]), tuple(map(str, i.get("entities") or ())))
+        (
+            str(i["subject"]),
+            str(i.get("need") or i["statement"]),
+            str(i["statement"]),
+            str(i["quote"]),
+            tuple(map(str, i.get("entities") or ())),
+        )
         for i in reply
     ]
+
+
+def _key(facts: tuple[Fact, ...]) -> tuple[str, ...]:
+    return tuple(sorted(f.evidence.quote for f in facts))
 
 
 def _overlap(golden: Golden) -> float:

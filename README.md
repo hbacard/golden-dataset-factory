@@ -34,9 +34,26 @@ the parents of a parent/child collection are kept. Otherwise use `--text-field`,
 `--source-field`, `--section-field` and `--where field=value`; dots reach nested
 fields (`metadata.source`).
 
-**Your model.** `--base-url` accepts any OpenAI-compatible server, `--api-key-env
-NAME` names the variable holding the key, and `--judge-model` uses another model to
-check the questions. Your chunks are sent to that server and nowhere else.
+**Your model.** Any server with an OpenAI-compatible API works. Your chunks are sent
+to the servers you name and nowhere else.
+
+```bash
+# Ollama, on this computer (default address)
+--model gemma4:latest
+
+# vLLM, started with: vllm serve <model> --api-key "$VLLM_KEY"
+--base-url http://my-server:8000/v1 --model <model> --api-key-env VLLM_KEY
+
+# A small model writes, a larger one checks
+--model gemma4:latest --judge-base-url http://my-server:8000/v1 --judge-model <model> \
+    --judge-api-key-env VLLM_KEY
+```
+
+The judge matters most: a small model tends to approve everything.
+
+**Your personas.** Describe people with a need ("an engineer debugging an agent in
+production"), not "a user": this is what makes questions sound real. If your corpus
+and your users do not share a language, `--language` is the language of your users.
 
 **Interruptions.** Replies are recorded in `pumps.cache.jsonl`. Run the same command
 again to continue without paying twice. This file contains parts of your corpus.
@@ -50,15 +67,21 @@ self-hosted Langfuse.
     chunks -> sample -> facts (with quotes) -> question -> checks -> dataset
 
 1. **Sample** evenly over files, in one streaming pass.
-2. **Extract facts**: self-contained statements, each with a quote. A quote that is
-   not word for word in the chunk is dropped.
+2. **Extract facts**: self-contained statements, each with a quote and with the need of
+   someone who does not know it yet. A quote that is not word for word in the chunk is
+   dropped.
 3. **Write the question** from the facts only. The writer never sees the chunk, the
    file name or a passage number, so it has no document to refer to.
-4. **Check**, sending the reason of a refusal back to the writer for one more try:
+4. **Check**, sending the reason of a refusal back to the writer, twice at most:
    - `no_source_reference`: "what is the document about?", "according to passage 2..."
-   - `Standalone`: a judge seeing only the question must know what it is about
+   - `one_question`: no "what is X, and how do I do Y?"
+   - `RightLanguage`: nothing is left in the language of the corpus
+   - `gives_away`: a situation does not name the function it is looking for
+   - `NamesSubject`: the product, library or rule it is about is named
+   - `Natural`: a judge picks the worst flaw of the question (vague, artificial, two
+     topics glued together...) and only "none" passes
    - `Answerable`: the evidence suffices, and for two-fact questions each is needed
-   - `NotDuplicate`
+   - `NotDuplicate`, and a fact makes only one question
 
 Types of questions: `single_fact`, `situation`, `multi_hop`, `comparison`, chosen with
 `--types single_fact=0.5,multi_hop=0.5`.
@@ -92,8 +115,12 @@ hit@k, recall@k, precision@k and MRR are computed without a model. See
 - Chunks that also answer but do not contain the quote count as misses, which
   lowers precision@k most. Labelling them is the next step.
 - Unanswerable questions and agent trajectories are not generated yet.
-- `no_source_reference` covers French and English; other languages rely on
-  `Standalone`.
+- `no_source_reference` and `one_question` cover French and English; other languages
+  rely on `Natural`.
+- Two-fact questions need two linked facts. When the corpus has too few, other types
+  take their place and the report says so.
+- A dataset is only as good as its chunks. Read the example shown by `inspect`: if code
+  or tables are missing there, the answers will miss them too.
 - Synthetic questions need a human eye: read a sample before trusting a score.
 
 ## Tests

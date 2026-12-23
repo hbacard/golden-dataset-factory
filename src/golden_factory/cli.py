@@ -136,9 +136,17 @@ def parser() -> argparse.ArgumentParser:
         help="environment variable holding the API key, if one is needed",
     )
     model.add_argument("--judge-model", help="model that checks (default: --model)")
+    model.add_argument(
+        "--judge-base-url", metavar="URL", help="its server (default: --base-url)"
+    )
+    model.add_argument(
+        "--judge-api-key-env",
+        metavar="NAME",
+        help="its key (default: --api-key-env, if the server is the same)",
+    )
     model.add_argument("--concurrency", type=_positive, default=4)
     build.add_argument(
-        "--passages", type=_positive, help="chunks to read (default: -n)"
+        "--passages", type=_positive, help="chunks to read (default: twice -n)"
     )
     build.add_argument("--seed", type=int, default=0)
 
@@ -229,11 +237,17 @@ def _inspect(args: argparse.Namespace) -> int:
 def _print_report(report: BuildReport) -> None:
     print(f"{report.passages} chunks read, {report.facts} facts found")
     for name, target in report.requested.items():
-        print(f"  {name}: {report.accepted[name]} of {target}")
+        print(f"  {name}: {report.accepted[name]} (asked for {target})")
     if report.rejected:
         print("Refused on the way:")
         for reason, count in report.rejected.most_common():
             print(f"  {count} x {reason}")
+
+
+def _secret(name: str | None) -> str | None:
+    if name and not os.environ.get(name):
+        raise SourceError(f"environment variable {name} is not set")
+    return os.environ[name] if name else None
 
 
 def _build(args: argparse.Namespace) -> int:
@@ -243,9 +257,12 @@ def _build(args: argparse.Namespace) -> int:
         )
     if not args.output.parent.is_dir():
         raise SourceError(f"directory {args.output.parent} does not exist")
-    api_key = None
-    if args.api_key_env and not (api_key := os.environ.get(args.api_key_env)):
-        raise SourceError(f"environment variable {args.api_key_env} is not set")
+    judge_url = args.judge_base_url or args.base_url
+    # A key is never sent to a server it was not given for.
+    judge_key_env = args.judge_api_key_env or (
+        args.api_key_env if judge_url == args.base_url else None
+    )
+    api_key, judge_key = _secret(args.api_key_env), _secret(judge_key_env)
 
     cache = ReplyCache(args.output.with_suffix(".cache.jsonl"))
     if len(cache):
@@ -253,21 +270,20 @@ def _build(args: argparse.Namespace) -> int:
             f"Resuming: {len(cache)} replies already in {cache.path}", file=sys.stderr
         )
 
-    def model(name: str):
-        return cache.wrap(
-            ChatModel(name, args.base_url, api_key), f"{args.base_url} {name}"
-        )
+    def model(name: str, url: str, key: str | None):
+        return cache.wrap(ChatModel(name, url, key), f"{url} {name}")
 
     factory = GoldenDatasetFactory(
-        model(args.model),
+        model(args.model, args.base_url, api_key),
         DomainProfile(args.about, tuple(args.persona), args.language),
         mix=args.types,
-        judge=model(args.judge_model or args.model),
+        judge=model(args.judge_model or args.model, judge_url, judge_key),
         seed=args.seed,
         concurrency=args.concurrency,
         progress=_progress,
     )
-    print(f"Chunks are sent to {args.base_url}", file=sys.stderr)
+    servers = " and ".join(dict.fromkeys((args.base_url, judge_url)))
+    print(f"Chunks are sent to {servers}", file=sys.stderr)
     try:
         with open_source(args) as (fields, passages):
             print(_describe(fields), file=sys.stderr)

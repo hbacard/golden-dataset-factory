@@ -162,6 +162,7 @@ def stratified_sample(
     stratum: Callable[[Passage], str] = lambda p: p.source,
     per_stratum: int = 5,
     min_words: int = 40,
+    together: int = 1,
 ) -> list[Passage]:
     """Up to ``n`` passages spread evenly over strata, in one streaming pass.
 
@@ -169,6 +170,8 @@ def stratified_sample(
     sampling), so a large collection is never loaded and a huge document cannot
     dominate. Raise ``per_stratum`` when the corpus has few documents. Pass a
     ``stratum`` function to balance on topic or content type instead of on file.
+    ``together`` passages of a stratum are taken at each turn: questions that need
+    two facts are impossible if every file gives a single passage.
     """
     pools: dict[str, list[Passage]] = {}
     seen: dict[str, int] = {}
@@ -187,6 +190,7 @@ def stratified_sample(
     for g in groups:
         rng.shuffle(g)
     out: list[Passage] = []
-    for depth in range(per_stratum):
-        out.extend(g[depth] for g in groups if depth < len(g))
+    for depth in range(0, per_stratum, together):
+        for g in groups:
+            out.extend(g[depth : depth + together])
     return out[:n]

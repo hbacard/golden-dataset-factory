@@ -185,10 +185,10 @@ def test_interrupted_build_resumes_without_paying_twice(
         prompts = [r[2]["messages"][0]["content"] for r in server.requests]
         return sum(p.startswith("[FACTS]") for p in prompts)
 
-    assert fact_calls() == 4
+    assert fact_calls() == 6
     broken = False
     assert main(build_args(chunks, server, out)) == 0
-    assert fact_calls() == 4
+    assert fact_calls() == 6
     assert len(load(out)) == 4
 
 
@@ -290,3 +290,19 @@ def test_golden_id_survives_a_correction(tmp_path):
 
 def test_reasoning_and_wrapped_replies():
     assert parse_json('<think>{"a": 0}</think> {"a": 1}') == {"a": 1}
+
+
+def test_judge_on_another_server_never_gets_the_key(
+    serve, chunks, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("WRITER_KEY", "s3cret")
+    llm = FakeLLM()
+    writer, judge = serve(chat(llm)), serve(chat(llm))
+    args = build_args(
+        chunks, writer, tmp_path / "g.jsonl", "--api-key-env", "WRITER_KEY"
+    )
+    args += ["--judge-base-url", f"{judge.url}/v1", "--judge-model", "big"]
+    assert main(args) == 0
+    assert {r[2]["model"] for r in writer.requests} == {"m"}
+    assert {r[2]["model"] for r in judge.requests} == {"big"}
+    assert not any("Authorization" in r[3] for r in judge.requests)

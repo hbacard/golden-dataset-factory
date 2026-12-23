@@ -7,8 +7,10 @@ import pytest
 from golden_factory import (
     MULTI_HOP,
     SINGLE_FACT,
+    SITUATION,
     DomainProfile,
     Evidence,
+    Fact,
     Golden,
     GoldenDatasetFactory,
     Passage,
@@ -16,9 +18,18 @@ from golden_factory import (
     load,
     save,
 )
-from golden_factory.filters import NotDuplicate, no_source_reference
+from golden_factory.filters import (
+    NamesSubject,
+    Natural,
+    NotDuplicate,
+    RightLanguage,
+    gives_away,
+    no_source_reference,
+    one_question,
+)
 from golden_factory.sources import from_file, from_qdrant, stratified_sample
-from golden_factory.text import coverage, parse_json
+from golden_factory.strategies import different_subjects, same_subject
+from golden_factory.text import coverage, parse_json, plain
 
 PROFILE = DomainProfile("test field", ("an engineer",))
 FILL = " filler" * 40
@@ -86,12 +97,18 @@ class FakeLLM:
                 "```json\n"
                 + json.dumps(
                     [
-                        {"statement": quote, "quote": quote, "entities": ["Zeta"]},
                         {
-                            "statement": "x",
-                            "quote": "this sentence was invented by the model",
+                            "subject": "Zeta",
+                            "statement": quote,
+                            "quote": quote,
+                            "entities": ["attempt"],
                         },
-                        {"statement": "x", "quote": "Zeta"},
+                        {
+                            "subject": "Zeta",
+                            "statement": "x",
+                            "quote": "this whole sentence was invented by the language model",
+                        },
+                        {"subject": "Zeta", "statement": "x", "quote": "Zeta"},
                     ]
                 )
                 + "\n```"
@@ -100,10 +117,10 @@ class FakeLLM:
             self.question_prompts.append(prompt)
             if "refused" not in prompt:
                 return '{"question": "De quoi parle le document ?", "answer": "Zeta"}'
-            facts = re.findall(r"^Fact: (.*)$", prompt, re.MULTILINE)
+            facts = re.findall(r"^Fact about .*?: (.*)$", prompt, re.MULTILINE)
             return json.dumps({"question": f"Ask {' '.join(facts)}", "answer": "ok"})
-        if prompt.startswith("[STANDALONE]"):
-            return '{"ok": true}'
+        if prompt.startswith("[NATURAL]"):
+            return '{"flaw": "none"}'
         evidence = prompt.split("Evidence:")[1].split("Question:")[0].count("\n- ")
         asked = prompt.split("Question:")[1].count("Zeta")
         return json.dumps({"sufficient": evidence >= asked})
@@ -145,12 +162,12 @@ def test_multi_hop_answerable_from_one_fact_is_rejected():
     factory = GoldenDatasetFactory(lenient, PROFILE, mix={MULTI_HOP: 1})
     goldens, report = factory.build([A, B], n=2)
     assert goldens == []
-    assert report.rejected["multi_hop: Answerable"] == 1  # 1st attempt: bad wording
+    assert report.rejected["multi_hop: Answerable"] == 2  # 1st attempt: bad wording
 
 
 def test_invalid_llm_replies_do_not_stop_the_build():
     goldens, report = GoldenDatasetFactory(lambda p: "sorry", PROFILE).build([A], n=2)
-    assert goldens == [] and report.rejected["facts: invalid reply"] == 2
+    assert goldens == [] and report.rejected["facts: invalid reply"] == 3
 
 
 def test_duplicates():
@@ -206,3 +223,241 @@ def test_same_passages_before_and_after_ingestion(tmp_path):
     before = set(from_file(path))
     assert len(before) == 3
     assert set(from_qdrant(client, "c")) == before
+
+
+def fact(quote, subject, *entities, source="a.md", section="S"):
+    return Fact(quote, Evidence(quote, source, section), subject, "", entities)
+
+
+# Questions and answers accepted by mistake in a real run (Ollama, 9B model, English
+# documentation, questions in French).
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        (
+            "Depuis quelle version l'image localstack/localstack impose-t-elle un jeton, et "
+            "quelle variable d'environnement faut-il définir ?"
+        ),
+        (
+            "Quand je ferme l'itérateur retourné, à quel moment la connexion HTTP est-elle "
+            "interrompue, et à quel instant cessent la génération et la facturation ?"
+        ),
+        (
+            "Quels spans représentent le travail effectué par PGTaskDurability, et comment "
+            "puis-je identifier quel modèle a produit chaque checkpoint ?"
+        ),
+        "What is Zeta? What does it do?",
+        "How do I start Zeta and where are its logs?",
+    ],
+)
+def test_two_questions_in_one_are_rejected(question):
+    assert one_question(q(question), ())
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Je veux arrêter Zeta et garder ses journaux, comment faire ?",
+        "Quelle différence y a-t-il entre Zeta et Eta ?",
+        "Which port do Zeta and Eta share?",
+        "Quel modèle choisir quand Zeta est lent et que la mémoire manque ?",
+    ],
+)
+def test_one_question_with_a_conjunction_passes(question):
+    assert one_question(q(question), ()) is None
+
+
+def test_answer_in_the_language_of_the_corpus_is_rejected():
+    golden = q("Quelle mesure est nécessaire pour un classificateur dans la boucle ?")
+    golden.answer = (
+        "A classifier inside the agent loop is a component that needs the same "
+        "measurement as a standalone classifier."
+    )
+    assert "English" in RightLanguage("French")(golden, ())
+    golden.answer = "TenacityTransport et AsyncTenacityTransport"
+    assert RightLanguage("French")(golden, ()) is None
+    golden.answer = (
+        "La même mesure que pour un classificateur utilisé seul, sans agent."
+    )
+    assert RightLanguage("French")(golden, ()) is None
+
+
+def test_question_must_name_its_subject():
+    asked = []
+
+    def judge(prompt):
+        asked.append(prompt)
+        return '{"named": false}'
+
+    facts = (fact("x", "Hugging Face"),)
+    check = NamesSubject(judge)
+    assert check(q("Comment annuler un flux avec Hugging Face ?"), facts) is None
+    assert not asked  # found literally: no model call
+    reason = check(q("Quand je ferme l'itérateur retourné, que se passe-t-il ?"), facts)
+    assert "Hugging Face" in reason and len(asked) == 1
+
+
+def test_pairs_never_mix_two_products():
+    rng = random.Random(0)
+    facts = [
+        fact("a", "pgtask", "model request", source="pgtask.md"),
+        fact("b", "AWS Lambda", "model request", source="aws.md"),
+        fact("c", "pgtask", "worker", source="pgtask.md", section="Workers"),
+        fact("d", "pgtask", "worker", source="pgtask.md", section="Tracing"),
+        fact("e", "pgtask", source="pgtask.md", section="Tracing"),
+    ]
+    pairs = list(same_subject(facts, rng))
+    # neither two products, nor two facts without a link, nor one section twice
+    assert [{f.evidence.quote for f in p} for p in pairs] == [{"c", "d"}]
+    compared = [{f.evidence.quote for f in p} for p in different_subjects(facts, rng)]
+    assert compared == [{"a", "b"}]
+
+
+def test_facts_that_cannot_make_a_question_are_dropped():
+    row = "| Planning | No | [Planning](https://example.org/docs/harness/planning/now)"
+    text = f"Zeta keeps every log for thirty days by default.\n{row}"
+    quotes = [
+        ("Zeta", "Zeta keeps every log for thirty days by default."),
+        ("Zeta", row),
+    ]
+    quotes.append(("Omega", quotes[0][1]))
+    reply = [{"subject": s, "statement": "x", "quote": t} for s, t in quotes]
+    factory = GoldenDatasetFactory(lambda p: json.dumps(reply), PROFILE)
+    facts, refused = factory.extract_facts(Passage(text, "a.md"))
+    assert [f.subject for f in facts] == ["Zeta"]
+    assert refused == {
+        "facts: table row, unreadable without its header": 1,
+        "facts: subject not in the text": 1,
+    }
+
+
+def test_a_fact_makes_only_one_question_and_tries_are_bounded():
+    llm = FakeLLM()
+    mix = {SINGLE_FACT: 1, SITUATION: 1}
+    goldens, report = GoldenDatasetFactory(llm, PROFILE, mix=mix).build([A, B], n=4)
+    assert len(goldens) == 2 == len({g.evidence[0].quote for g in goldens})
+    assert report.accepted == {"single_fact": 2}
+
+    passages = [Passage(f"Zeta {i} " + A.text, f"{i}.md") for i in range(20)]
+    never = GoldenDatasetFactory(
+        FakeLLM(),
+        PROFILE,
+        mix={SINGLE_FACT: 1},
+        filters=[lambda g, f: "no"],
+        attempts=1,
+    )
+    goldens, report = never.build(passages, n=2, n_passages=20)
+    assert goldens == [] and sum(report.rejected.values()) == 2 * 4 + 40
+
+
+def test_neighbours_are_sampled_together():
+    passages = [Passage(f"{i}" + FILL, f"{i % 6}.md", str(i)) for i in range(30)]
+    sample = stratified_sample(passages, 6, random.Random(0), together=2)
+    assert len({p.source for p in sample}) == 3
+
+
+# Second real run: a larger model, ten questions accepted out of ten, half of them weak.
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Que dit la documentation de Pydantic AI au sujet de TenacityTransport ?",
+        "Selon la doc, quelle est la limite ?",
+        "What does the Zeta documentation say about retries?",
+        "According to the official docs, how do I start Zeta?",
+    ],
+)
+def test_references_to_the_documentation_are_rejected(question):
+    assert no_source_reference(q(question), ())
+
+
+def test_generating_documentation_is_a_legitimate_topic():
+    question = "Comment générer la documentation d'un module avec Sphinx ?"
+    assert no_source_reference(q(question), ()) is None
+
+
+def test_two_questions_with_que_are_rejected():
+    question = "Quelle mesure exige-t-il, et que signifie une justesse de 80 % ?"
+    assert one_question(q(question), ())
+
+
+def test_short_answer_left_in_english_is_rejected():
+    golden = q("Comment interrompre un flux actif, même depuis une autre tâche ?")
+    golden.answer = (
+        "cancel() safely interrupts an active local stream pull, including one running "
+        "in another task."
+    )
+    assert "English" in RightLanguage("French")(golden, ())
+
+
+def test_a_situation_must_not_name_its_solution():
+    golden = q(
+        "Je veux arrêter un flux avec result.StreamedRunResult.cancel, comment ?"
+    )
+    golden.type = "situation"
+    golden.answer = "cancel() interrompt le flux, avec OpenTelemetry."
+    assert "cancel" in gives_away(golden, (fact("x", "Pydantic AI"),))
+    golden.question = "Mon flux continue après une erreur, comment l'arrêter ?"
+    assert gives_away(golden, (fact("x", "Pydantic AI"),)) is None
+    golden.question = "Que fait cancel dans Pydantic AI ?"
+    golden.type = "single_fact"
+    assert gives_away(golden, ()) is None
+
+
+def test_language_of_the_profile():
+    golden = q("How do I stop it when the run is over?")
+    assert "English" in RightLanguage("Français")(golden, ())
+    assert RightLanguage("English")(golden, ()) is None
+    assert RightLanguage("Klingon")(golden, ()) is None
+
+
+def test_the_judge_names_a_flaw():
+    replies = iter(
+        ['{"flaw": "two_topics", "reason": "glued"}', '{"flaw": "None"}', "{}"]
+    )
+    judge = Natural(lambda p: next(replies), PROFILE)
+    assert "nothing to do with each other (glued)" in judge(q("x"), ())
+    assert judge(q("x"), ()) is None
+    with pytest.raises(KeyError):
+        judge(q("x"), ())
+
+
+def test_links_are_removed_from_texts():
+    text = (
+        "Use [`Zeta`][lib.Zeta] or [the guide](https://example.org/a#b), items[0][1]."
+    )
+    assert plain(text) == "Use `Zeta` or the guide, items[0][1]."
+    links = "[Capabilities and toolsets](../ext.md); [100+ with the Harness SDK](https://x.y)"
+    reply = [{"subject": "Harness SDK", "statement": "x", "quote": links}]
+    factory = GoldenDatasetFactory(lambda p: json.dumps(reply), PROFILE)
+    assert factory.extract_facts(Passage(links, "a.md"))[1] == {"facts: only links": 1}
+
+
+def test_missing_two_fact_questions_are_replaced():
+    passages = [
+        Passage(f"Zeta {n} " + A.text, f"{n}.md")
+        for n in ("one", "two", "three", "four")
+    ]
+    passages = [
+        Passage(p.text.replace("Zeta", f"Zeta{i}"), p.source)
+        for i, p in enumerate(passages)
+    ]
+
+    def llm(prompt):
+        if prompt.startswith("[FACTS]"):
+            text = re.search(r"<text>\n(.*?)\n</text>", prompt, re.DOTALL).group(1)
+            name = text.split()[0]
+            quote = text.split(".")[0] + "."
+            return json.dumps([{"subject": name, "statement": quote, "quote": quote}])
+        if prompt.startswith("[QUESTION]"):
+            name = re.search(r"Fact about (\w+)", prompt).group(1)
+            return json.dumps({"question": f"How does {name} work?", "answer": "ok"})
+        return '{"flaw": "none", "sufficient": true}'
+
+    factory = GoldenDatasetFactory(llm, PROFILE, mix={SINGLE_FACT: 1, MULTI_HOP: 1})
+    goldens, report = factory.build(passages, n=4)
+    assert report.requested == {"single_fact": 2, "multi_hop": 2}
+    assert report.accepted == {"single_fact": 4} and len(goldens) == 4
