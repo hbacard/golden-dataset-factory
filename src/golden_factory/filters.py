@@ -7,7 +7,7 @@ import re
 import threading
 from collections.abc import Callable
 
-from .models import LLM, DomainProfile, Fact, Golden
+from .models import LLM, DomainProfile, Evidence, Fact, Golden
 from .text import normalize, parse_json
 
 SITUATION_TYPE = "situation"
@@ -55,11 +55,14 @@ def no_source_reference(golden: Golden, facts: tuple[Fact, ...]) -> str | None:
 
 _ASKS_FR = r"(?:comment|pourquoi|quand|où|combien|quoi|quel(?:le)?s?|lequel|laquelle|lesquel(?:le)?s)"
 _ASKS_EN = r"(?:how|why|when|where|who|what|which)"
+_INVERTED = r"-(?:t-)?(?:il|elle|on|ils|elles|je|tu|nous|vous)\b"  # "bloque-t-il"
 _SECOND_QUESTION_RE = re.compile(
     rf"\b(?:et|ou)\s+(?:(?:à|de|dans|par|pour|avec|sur)\s+)?{_ASKS_FR}\b"
     rf"|\b(?:and|or)\s+(?:(?:at|in|by|for|with|on|from)\s+)?{_ASKS_EN}\b"
     r"|\bet\s+que\s+(?:signifie|veut|fait|se\s+passe|dit|devien|faut|faire|doi|peu)"
-    r"|\bet\s+qu['’]est-ce\b"
+    r"|\bet\s+(?:qu['’])?est-ce\b"
+    rf"|{_INVERTED}[^?]*\b(?:et|ou)\b[^?]*{_INVERTED}"
+    r"|\b(?:and|or)\s+(?:does|did|(?:is|are|can|will|should|do)\s+(?:it|they|i|you|we|the))\b"
     r"|\?.*\?",
     re.IGNORECASE | re.DOTALL,
 )
@@ -176,7 +179,8 @@ def gives_away(golden: Golden, facts: tuple[Fact, ...]) -> str | None:
 
 
 FLAWS = {
-    "vague": "it could apply to many things, or a name it needs is missing",
+    "vague": "it could apply to many things, a name it needs is missing, or it asks for "
+    "an overview ('what can X do?')",
     "artificial": "nobody would say it: it was written from the answer, lists its "
     "elements, or strings technical terms together",
     "about_text": "it is about a documentation or a text, not about the field",
@@ -216,19 +220,40 @@ class Natural:
         return f"{FLAWS[flaw]} ({reply.get('reason')})"
 
 
+def _quotes(evidence: list[Evidence]) -> str:
+    return "\n".join(f"- [{e.source} > {e.section}] {e.quote}" for e in evidence)
+
+
 class Answerable:
-    """The evidence must suffice, and every piece of it must be necessary."""
+    """The evidence must suffice, and every piece of it must be necessary.
+
+    Necessity is judged on the question alone: compared with the proposed answer, a
+    useless second fact looks needed as soon as the answer mentions it.
+    """
 
     def __init__(self, llm: LLM):
         self.llm = llm
 
-    def _sufficient(self, golden: Golden, evidence: list) -> tuple[bool, str]:
-        quotes = "\n".join(f"- [{e.source} > {e.section}] {e.quote}" for e in evidence)
+    def _enough(self, golden: Golden, evidence: list[Evidence]) -> bool:
         reply = parse_json(
             self.llm(
-                "[ANSWERABLE] Using ONLY the evidence, not your own knowledge, decide "
-                "whether it fully supports the proposed answer to the question.\n"
-                f"Evidence:\n{quotes}\nQuestion: {golden.question}\n"
+                "[ENOUGH] Using ONLY the evidence, could a careful reader answer the "
+                "question? Do not ask for details that the question does not ask.\n"
+                f"Evidence:\n{_quotes(evidence)}\nQuestion: {golden.question}\n"
+                'Reply with JSON only: {"sufficient": true or false}'
+            )
+        )
+        return reply["sufficient"] is True
+
+    def _supported(self, golden: Golden) -> tuple[bool, str]:
+        reply = parse_json(
+            self.llm(
+                "[ANSWERABLE] Judge the proposed answer. It is sufficient only if BOTH "
+                "are true:\n"
+                "1. the evidence alone, without your own knowledge, supports all of it;\n"
+                "2. it solves the question: whoever asks 'how' learns what to do, and no "
+                "word such as 'the function' or 'it' points to something never named.\n"
+                f"Evidence:\n{_quotes(golden.evidence)}\nQuestion: {golden.question}\n"
                 f"Proposed answer: {golden.answer}\n"
                 'Reply with JSON only: {"sufficient": true or false, '
                 '"problem": "what is missing or added, in a few words"}'
@@ -237,7 +262,7 @@ class Answerable:
         return reply["sufficient"] is True, str(reply.get("problem") or "")
 
     def __call__(self, golden: Golden, facts: tuple[Fact, ...]) -> str | None:
-        sufficient, problem = self._sufficient(golden, golden.evidence)
+        sufficient, problem = self._supported(golden)
         if not sufficient:
             return (
                 "the exact words do not fully support the answer: "
@@ -247,7 +272,7 @@ class Answerable:
         if len(golden.evidence) > 1:
             for i in range(len(golden.evidence)):
                 rest = golden.evidence[:i] + golden.evidence[i + 1 :]
-                if self._sufficient(golden, rest)[0]:
+                if self._enough(golden, rest):
                     return "one of the facts is not needed to answer"
         return None
 

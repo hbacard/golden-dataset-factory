@@ -1,6 +1,7 @@
 import json
 import random
 import re
+from collections import Counter
 
 import pytest
 
@@ -18,7 +19,9 @@ from golden_factory import (
     load,
     save,
 )
+from golden_factory.factory import _choose
 from golden_factory.filters import (
+    Answerable,
     NamesSubject,
     Natural,
     NotDuplicate,
@@ -35,6 +38,7 @@ PROFILE = DomainProfile("test field", ("an engineer",))
 FILL = " filler" * 40
 A = Passage("Zeta retries a failed call exactly five times." + FILL, "a.md", "Zeta")
 B = Passage("The Zeta timeout applies to each single attempt." + FILL, "b.md", "Limits")
+C = Passage("Zeta writes one log line for every attempt." + FILL, "c.md", "Logs")
 
 
 def q(text):
@@ -101,7 +105,7 @@ class FakeLLM:
                             "subject": "Zeta",
                             "statement": quote,
                             "quote": quote,
-                            "entities": ["attempt"],
+                            "entities": ["log" if "log" in quote else "attempt"],
                         },
                         {
                             "subject": "Zeta",
@@ -129,13 +133,15 @@ class FakeLLM:
 def test_build_end_to_end(tmp_path):
     llm = FakeLLM()
     factory = GoldenDatasetFactory(llm, PROFILE, mix={SINGLE_FACT: 1, MULTI_HOP: 1})
-    goldens, report = factory.build([A, B], n=2)
+    goldens, report = factory.build([A, B, C], n=2)
 
     assert report.requested == {"single_fact": 1, "multi_hop": 1}
     assert report.accepted == {"single_fact": 1, "multi_hop": 1}
     assert report.rejected["single_fact: no_source_reference"] == 1
-    assert report.rejected["facts: quote not verbatim"] == 2
-    assert report.rejected["facts: quote too short"] == 2
+    assert report.rejected["facts: quote not verbatim"] == 3
+    assert report.rejected["facts: quote too short"] == 3
+    quotes = [e.quote for g in goldens for e in g.evidence]
+    assert len(set(quotes)) == 3  # no quote serves twice
     # the writer never sees the passages nor where the facts come from
     assert not any("filler" in p or ".md" in p for p in llm.question_prompts)
 
@@ -143,9 +149,9 @@ def test_build_end_to_end(tmp_path):
     save(goldens, path)
     assert load(path) == goldens
 
-    perfect = evaluate(goldens, lambda q, k: [A.text, B.text], k=2)
+    perfect = evaluate(goldens, lambda q, k: [A.text, B.text, C.text], k=3)
     assert perfect["all"]["recall"] == 1
-    partial = evaluate(goldens, lambda q, k: ["noise", A.text], k=2)
+    partial = evaluate(goldens, lambda q, k: ["noise", quotes[0]], k=2)
     assert partial["multi_hop"] == {
         "n": 1, "hit": 1, "recall": 0.5, "precision": 0.5, "mrr": 0.5,
     }  # fmt: skip
@@ -156,7 +162,9 @@ def test_multi_hop_answerable_from_one_fact_is_rejected():
 
     def lenient(prompt):
         return (
-            '{"sufficient": true}' if prompt.startswith("[ANSWERABLE]") else llm(prompt)
+            '{"sufficient": true}'
+            if prompt.startswith(("[ANSWERABLE]", "[ENOUGH]"))
+            else llm(prompt)
         )
 
     factory = GoldenDatasetFactory(lenient, PROFILE, mix={MULTI_HOP: 1})
@@ -461,3 +469,72 @@ def test_missing_two_fact_questions_are_replaced():
     goldens, report = factory.build(passages, n=4)
     assert report.requested == {"single_fact": 2, "multi_hop": 2}
     assert report.accepted == {"single_fact": 4} and len(goldens) == 4
+
+
+# Third real run: half of the questions good, and four out of ten on the same page.
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Un outil lent bloque-t-il la session et le modèle continue-t-il de parler ?",
+        "Est-ce que Zeta réessaie et est-ce que cela coûte ?",
+        "Does Zeta block the session, and does the model keep speaking?",
+        "Which tool blocks Zeta, and can I stop it?",
+    ],
+)
+def test_two_inverted_questions_are_rejected(question):
+    assert one_question(q(question), ())
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Zeta peut-il lire et modifier les réunions ?",
+        "Can Zeta read and update the meetings?",
+        "L'activation de read_only=True empêche-t-elle le texte d'atteindre le modèle ?",
+    ],
+)
+def test_one_inverted_question_passes(question):
+    assert one_question(q(question), ()) is None
+
+
+def test_groups_never_share_a_quote_and_sources_are_balanced():
+    a, b, c = (fact(x, "Grain", source="grain.md") for x in "abc")
+    d, e = (
+        fact("d", "Cohere", source="cohere.md"),
+        fact("e", "Google", source="google.md"),
+    )
+    waiting = [(a, b), (a, c), (c,), (d,), (e,)]
+    chosen = _choose(waiting, 3, set(), Counter())
+    assert chosen == [(a, b), (d,), (e,)]
+    assert waiting == [(a, c), (c,)]
+    # "a" was accepted since: the group that reuses it is dropped for good
+    assert _choose(waiting, 3, {"a", "b"}, Counter({"grain.md": 1})) == [(c,)]
+    assert waiting == []
+
+
+def test_quote_that_stops_before_the_code_is_dropped():
+    text = (
+        "To run the Zeta example you first need to start the server:\n```\nzeta up\n```"
+    )
+    quotes = [text.split("\n")[0], text]
+    reply = [{"subject": "Zeta", "statement": "x", "quote": x} for x in quotes]
+    factory = GoldenDatasetFactory(lambda p: json.dumps(reply), PROFILE)
+    facts, refused = factory.extract_facts(Passage(text, "a.md"))
+    assert [f.evidence.quote for f in facts] == [text]
+    assert refused == {"facts: quote stops before what it announces": 1}
+
+
+def test_a_useless_second_fact_is_found_even_if_the_answer_mentions_it():
+    asked = []
+
+    def judge(prompt):
+        asked.append(prompt)
+        return '{"sufficient": true}'
+
+    golden = q("Which warning says that Grain gave no tool?")
+    golden.answer = "MCPReadOnlyNoToolsWarning; clips cannot be created either."
+    golden.evidence = [Evidence("one", "a"), Evidence("two", "b")]
+    assert Answerable(judge)(golden, ()) == "one of the facts is not needed to answer"
+    assert "clips" in asked[0] and "clips" not in asked[1]

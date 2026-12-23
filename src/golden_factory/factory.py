@@ -17,6 +17,7 @@ from .text import coverage, normalize, parse_json, plain
 log = logging.getLogger(__name__)
 
 DEFAULT_MIX = {SINGLE_FACT: 0.4, SITUATION: 0.35, MULTI_HOP: 0.25}
+POOL = 200  # groups of facts compared to keep the sources balanced
 NOT_JSON = "Your previous reply was not the requested JSON.\n"
 
 # (stage, done, total), called from the thread that runs ``build``
@@ -132,7 +133,8 @@ class GoldenDatasetFactory:
         report.facts = len(facts)
 
         goldens: list[Golden] = []
-        used: set[tuple[str, ...]] = set()  # the same fact makes only one question
+        used: set[str] = set()  # quotes: the same fact makes only one question
+        per_source: Counter = Counter()
         missing = 0
         # Two-fact questions first: what the corpus cannot give is made up for by the
         # other types.
@@ -141,23 +143,26 @@ class GoldenDatasetFactory:
             if not strategy.combines_facts:
                 target += missing
                 missing = 0
-            groups = islice(
-                (g for g in strategy.select(facts, self.rng) if _key(g) not in used),
-                self.max_tries * target,
-            )
+            groups = strategy.select(facts, self.rng)
+            tries = self.max_tries * target
+            waiting: list[tuple[Fact, ...]] = []
             # Each wave asks for what is still missing, so nothing is written in vain.
             while left := target - report.accepted[strategy.name]:
+                waiting.extend(islice(groups, POOL - len(waiting)))
+                chosen = _choose(waiting, min(left, tries), used, per_source)
+                if not chosen:
+                    break  # not enough facts: visible in the report
+                tries -= len(chosen)
                 wave = [
                     (strategy, group, self.rng.choice(self.profile.personas))
-                    for group in islice(groups, left)
+                    for group in chosen
                 ]
-                if not wave:
-                    break  # not enough facts: visible in the report
                 results = self._parallel(self.write, wave)
                 for (_, group, _), (golden, refused) in zip(wave, results, strict=True):
                     report.rejected.update(refused)
                     if golden:
-                        used.add(_key(group))
+                        used.update(f.evidence.quote for f in group)
+                        per_source.update({f.evidence.source for f in group})
                         goldens.append(golden)
                         report.accepted[strategy.name] += 1
                         self.progress("questions accepted", len(goldens), n)
@@ -191,8 +196,9 @@ class GoldenDatasetFactory:
             "- statement: understandable alone, with the full name of the thing it is "
             "about (never 'it', 'this method', 'the document').\n"
             "- quote: ONE contiguous span copied character by character from the text, "
-            "one sentence, two at most, enough to prove the whole statement. If the "
-            "essential part is missing from the text, skip the fact.\n"
+            "one sentence, two at most, enough to prove the whole statement. Include the "
+            "code or list that a sentence announces, and the sentence that names what "
+            "'the function' or 'it' is. If this gets long, skip the fact.\n"
             "- entities: the specific names involved (tools, parameters, concepts).\n"
             f"Source: {passage.source} > {passage.section}\n"
             f"<text>\n{passage.text}\n</text>\n"
@@ -217,6 +223,8 @@ class GoldenDatasetFactory:
                 refused["facts: table row, unreadable without its header"] += 1
             elif length < self.min_quote_words:
                 refused["facts: quote too short"] += 1
+            elif quote.rstrip().endswith(":"):
+                refused["facts: quote stops before what it announces"] += 1
             elif length > self.max_quote_words:
                 refused["facts: quote too long"] += 1
             elif len(normalize(plain(quote, keep_label=False)).split()) < 4:
@@ -244,7 +252,7 @@ class GoldenDatasetFactory:
                 f"You are {persona}. You have a need and ask a colleague for help.\n"
                 f"{strategy.instruction}\n"
                 "- Ask ONE thing, in at most 35 words.\n"
-                f"- Name {names} in the question.\n"
+                f"- Name {names} where it comes naturally, not as a heading.\n"
                 "- Keep technical terms and names as they are, do not translate them.\n"
                 "- Do not reveal the answer in the question.\n"
                 "- Answer the question, no more: leave out what it does not ask. Use only "
@@ -309,8 +317,26 @@ def _facts(reply) -> list[tuple[str, str, str, str, tuple[str, ...]]]:
     ]
 
 
-def _key(facts: tuple[Fact, ...]) -> tuple[str, ...]:
-    return tuple(sorted(f.evidence.quote for f in facts))
+def _choose(
+    waiting: list[tuple[Fact, ...]], count: int, used: set[str], per_source: Counter
+) -> list[tuple[Fact, ...]]:
+    """Take ``count`` groups out of ``waiting``, the least used sources first.
+
+    Two groups never share a quote, with each other or with an accepted question.
+    """
+    waiting[:] = [g for g in waiting if not used & {f.evidence.quote for f in g}]
+    taken, load = set(), Counter(per_source)
+    chosen: list[tuple[Fact, ...]] = []
+    while len(chosen) < count:
+        free = [g for g in waiting if not taken & {f.evidence.quote for f in g}]
+        if not free:
+            break
+        group = min(free, key=lambda g: max(load[f.evidence.source] for f in g))
+        chosen.append(group)
+        waiting.remove(group)
+        taken.update(f.evidence.quote for f in group)
+        load.update({f.evidence.source for f in group})
+    return chosen
 
 
 def _overlap(golden: Golden) -> float:

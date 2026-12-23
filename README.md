@@ -81,7 +81,8 @@ self-hosted Langfuse.
    - `Natural`: a judge picks the worst flaw of the question (vague, artificial, two
      topics glued together...) and only "none" passes
    - `Answerable`: the evidence suffices, and for two-fact questions each is needed
-   - `NotDuplicate`, and a fact makes only one question
+   - `NotDuplicate`, and a quote serves only one question; the least used files come
+     first
 
 Types of questions: `single_fact`, `situation`, `multi_hop`, `comparison`, chosen with
 `--types single_fact=0.5,multi_hop=0.5`.
